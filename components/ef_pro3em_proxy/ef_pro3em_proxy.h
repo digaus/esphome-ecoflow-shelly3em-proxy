@@ -1,0 +1,212 @@
+#pragma once
+
+// Ef Pro3EM Proxy -- ESPHome external component (ESP-IDF, Bluedroid).
+//
+// Impersonates an EcoFlowPro3EM toward the EcoFlow app over BLE and forwards
+// Shelly mOS RPC to a REAL standard Shelly 3-phase energy meter (Pro3EM or
+// 3EM Gen3) over HTTP on the LAN. Ported 1:1 from the proven NimBLE-Arduino
+// sketch ef_pro3em_proxy.ino v2.1.
+//
+// Design (same as the sketch):
+//   - The impersonated EcoFlow identity is DERIVED from the chosen meter's own
+//     MAC: it appears as EcoFlowPro3EM-<MAC>, id ecoflowpro3em-<maclower>.
+//   - Shelly.GetDeviceInfo is answered locally with a spoofed EFPEM identity.
+//   - WiFi.SetConfig / WiFi.GetStatus are stubbed LOCALLY so the real meter's
+//     network config is never touched (it stays on LAN). Everything else
+//     (incl. MQTT.SetConfig) is forwarded to the real meter and the response is
+//     rewritten real-id -> ef-id.
+//
+// New vs. the sketch:
+//   - The target meter is discovered via mDNS (_shelly._tcp, filtered to the
+//     3-phase EM family) and chosen through a Home Assistant `select`.
+//   - On selection the EF identity is re-derived and advertising restarts.
+
+#include "esphome/core/component.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
+
+#ifdef USE_ESP32
+
+#include "esphome/components/esp32_ble/ble.h"
+#include "esphome/components/esp32_ble_server/ble_server.h"
+#include "esphome/components/esp32_ble_server/ble_characteristic.h"
+
+#ifdef USE_SELECT
+#include "esphome/components/select/select.h"
+#endif
+
+#include <string>
+#include <vector>
+#include <map>
+#include <span>
+#include <cstdint>
+
+// FreeRTOS: the HTTP forward to the real meter is blocking (connect + recv, up
+// to ~4 s). Running it inline on the main loop stalls BLE (watchdog warnings and
+// potential app-side RPC timeouts), so it runs in a dedicated worker task and
+// the result is handed back to loop() through queues.
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+
+namespace esphome::ef_pro3em_proxy {
+
+// Shelly mOS BLE-RPC GATT UUIDs (same as the sketch / real Shelly firmware).
+static constexpr const char *SVC_RPC = "5f6d4f53-5f52-5043-5f53-56435f49445f";
+static constexpr const char *CH_DATA = "5f6d4f53-5f52-5043-5f64-6174615f5f5f";
+static constexpr const char *CH_RXC = "5f6d4f53-5f52-5043-5f72-785f63746c5f";
+static constexpr const char *CH_TXC = "5f6d4f53-5f52-5043-5f74-785f63746c5f";
+
+struct DiscoveredMeter {
+  std::string instance;  // mDNS instance label, e.g. "shellypro3em-a1b2c3d4e5f6"
+  std::string ip;        // dotted IPv4
+  std::string mac;       // 12 hex upper, derived from instance if TXT absent
+  std::string app;       // GetDeviceInfo "app" if known (TXT), else ""
+};
+
+class EfPro3emProxy : public Component {
+ public:
+  void setup() override;
+  void loop() override;
+  void dump_config() override;
+  float get_setup_priority() const override;
+
+  void set_rescan_interval(uint32_t ms) { this->rescan_interval_ = ms; }
+
+  // EFPEM identity fields reported in GetDeviceInfo (captured from a real EFPEM).
+  void set_ef_model(const std::string &v) { this->ef_model_ = v; }
+  void set_ef_fw(const std::string &v) { this->ef_fw_ = v; }
+  void set_ef_ver(const std::string &v) { this->ef_ver_ = v; }
+  void set_ef_app(const std::string &v) { this->ef_app_ = v; }
+
+#ifdef USE_SELECT
+  void set_target_select(select::Select *sel) { this->target_select_ = sel; }
+#endif
+
+  // Trigger an mDNS scan now (also called periodically).
+  void rescan();
+  // Choose a target by its mDNS instance label; re-derives identity + re-advertises.
+  bool select_target(const std::string &instance);
+  // Current target instance (empty if none chosen yet).
+  const std::string &current_target() const { return this->target_instance_; }
+
+  // Separate fields for the web UI (one combined line gets too wide).
+  std::string status_string() const;                           // one-liner (kept for convenience)
+  std::string status_short() const;                            // "Advertising" / "Searching" / "Idle"
+  const std::string &advertised_name() const { return this->ef_name_; }   // EcoFlowPro3EM-<MAC> or ""
+  const std::string &backend_ip() const { return this->target_ip_; }      // real meter IP or ""
+  // Number of discovered 3EM meters.
+  size_t meter_count() const { return this->meters_.size(); }
+
+ protected:
+  // ---- BLE GATT framing (central -> us) ----
+  void on_txc_write_(std::span<const uint8_t> data);
+  void on_data_write_(std::span<const uint8_t> data);
+  void on_data_read_();
+  void handle_request_(const std::string &req_json);
+  // Load a finished RPC response into tx_buf_ and notify rx_ctl with its length
+  // (the central then reads ch_data_ in chunks). Called on the main loop for both
+  // the synchronous local answers and the async forwarded ones.
+  void deliver_response_(const std::string &resp);
+  // Worker-task plumbing for the non-blocking HTTP forward.
+  void start_forward_worker_();
+  static void forward_task_(void *arg);
+  void poll_forward_results_();
+
+  // ---- identity ----
+  void derive_ef_identity_(const std::string &mac_upper);
+  void apply_advertising_();  // set_name + manufacturer_data + refresh
+
+  // ---- forwarding / stubs ----
+  std::string forward_http_(const std::string &req_json, const std::string &ip);
+  std::string local_envelope_(const std::string &id_tok, const std::string &result_json);
+  void rewrite_real_to_ef_(std::string &s);
+
+  // ---- mDNS ----
+  void mdns_scan_();
+  // Persist the chosen target instance to flash so a reboot keeps the same meter
+  // (and therefore the same EcoFlow identity the user onboarded).
+  void save_target_pref_(const std::string &instance);
+#ifdef USE_SELECT
+  void publish_select_options_();
+#endif
+
+  esp32_ble_server::BLEServer *server_{nullptr};
+  esp32_ble_server::BLECharacteristic *ch_data_{nullptr};
+  esp32_ble_server::BLECharacteristic *ch_rxc_{nullptr};
+  esp32_ble_server::BLECharacteristic *ch_txc_{nullptr};
+  bool service_created_{false};
+  // We request advertising ourselves exactly once: the esp32_ble_server only
+  // auto-starts advertising when a YAML service (or manufacturer_data) asks for
+  // it. Ours is a runtime service, so advertising_ref_count_ stays 0 and every
+  // refresh would STOP advertising. advertising_start() bumps the ref count.
+  bool advertising_started_{false};
+
+#ifdef USE_SELECT
+  select::Select *target_select_{nullptr};
+#endif
+
+  // EFPEM identity config
+  std::string ef_model_;
+  std::string ef_fw_;
+  std::string ef_ver_;
+  std::string ef_app_;
+
+  // Derived EcoFlow identity (for the currently selected target)
+  std::string ef_mac_;       // A1B2C3D4E5F6 (upper)
+  std::string ef_name_;      // "EcoFlowPro3EM-<MAC>" -- STATIC storage for set_name()
+  std::string ef_id_;        // "ecoflowpro3em-<maclower>"
+  std::string ef_dev_info_;  // GetDeviceInfo result JSON
+  uint8_t mac_le_[6]{};      // MAC little-endian for manufacturer data
+
+  // Selected real backend
+  std::string target_instance_;
+  std::string target_ip_;
+  std::string real_id_;         // "shelly...-<maclower>" (for rewrite)
+  std::string real_mac_upper_;
+  std::string real_mac_lower_;
+
+  // RPC framing state
+  uint32_t req_expected_{0};
+  std::string req_buf_;
+  std::string tx_buf_;
+  size_t tx_off_{0};
+  size_t read_chunk_{20};  // inferred from observed write chunk size (>= 20)
+
+  // Async HTTP-forward worker: req queue (main loop -> worker) + result queue
+  // (worker -> main loop). Jobs/results are heap-allocated and passed by pointer.
+  QueueHandle_t fwd_req_q_{nullptr};
+  QueueHandle_t fwd_resp_q_{nullptr};
+  TaskHandle_t fwd_task_{nullptr};
+
+  // WiFi stub state
+  std::string fake_ssid_;
+
+  // Discovery
+  std::map<std::string, DiscoveredMeter> meters_;  // keyed by instance label
+  uint32_t rescan_interval_{30000};
+  uint32_t last_scan_{0};
+
+  // Persisted target selection (survives reboot). saved_target_ is the instance
+  // label last chosen; on boot we wait for it to be rediscovered and reselect it
+  // instead of grabbing whichever meter happens to be found first.
+  ESPPreferenceObject target_pref_;
+  std::string saved_target_;
+};
+
+#ifdef USE_SELECT
+// Select that lets the user pick which discovered meter to proxy.
+class EfTargetSelect : public select::Select, public Component {
+ public:
+  void set_parent(EfPro3emProxy *parent) { this->parent_ = parent; }
+  void dump_config() override;
+
+ protected:
+  void control(const std::string &value) override;
+  EfPro3emProxy *parent_{nullptr};
+};
+#endif
+
+}  // namespace esphome::ef_pro3em_proxy
+
+#endif  // USE_ESP32

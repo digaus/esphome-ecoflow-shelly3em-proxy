@@ -1,0 +1,95 @@
+esphome:
+  name: ecoflow-proxy
+  friendly_name: EcoFlow Pro3EM Proxy
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+# Optional Home Assistant link (the node also works standalone via web_server).
+api:
+ota:
+  - platform: esphome
+
+# No baked-in WiFi credentials: the node boots into an AP + captive portal
+# where you enter your WiFi once; ESPHome stores it in flash afterwards.
+wifi:
+  ap:
+    ssid: "EcoFlow-Proxy Setup"
+
+captive_portal:
+
+# Standalone web UI on port 80: shows the "Proxy Target" dropdown, state and
+# logs in a browser -- no Home Assistant required to pick the meter.
+web_server:
+  version: 3
+
+# mDNS is required: the proxy browses _shelly._tcp to discover 3EM meters.
+mdns:
+
+# ESPHome's built-in Bluedroid BLE stack + GATT server. No Arduino, no NimBLE.
+esp32_ble:
+esp32_ble_server:
+  manufacturer: "Allterco"
+  model: "Pro3EM"
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+ef_pro3em_proxy:
+  id: ef_proxy
+  # EF identity fields default to the captured EFPEM values; override if needed.
+  rescan_interval: 30s
+
+select:
+  - platform: ef_pro3em_proxy
+    ef_pro3em_proxy_id: ef_proxy
+    name: "Proxy Target"
+
+# Status split into separate fields (one combined line gets too wide).
+text_sensor:
+  - platform: template
+    name: "Status"
+    id: proxy_status
+    update_interval: 5s
+    lambda: |-
+      return id(ef_proxy).status_short();
+  - platform: template
+    name: "Advertised Name"
+    id: proxy_adv_name
+    update_interval: 5s
+    lambda: |-
+      std::string n = id(ef_proxy).advertised_name();
+      return n.empty() ? std::string("-") : n;
+  - platform: template
+    name: "Target IP"
+    id: proxy_target_ip
+    update_interval: 5s
+    lambda: |-
+      std::string ip = id(ef_proxy).backend_ip();
+      return ip.empty() ? std::string("-") : ip;
+
+# Count of discovered 3EM meters (handy to see mDNS working at a glance).
+sensor:
+  - platform: template
+    name: "Discovered Meters"
+    id: discovered_meters
+    update_interval: 5s
+    accuracy_decimals: 0
+    lambda: |-
+      return (float) id(ef_proxy).meter_count();
+
+# Buttons: restart the node, and force an immediate mDNS rescan.
+button:
+  - platform: restart
+    name: "Restart"
+  - platform: template
+    name: "Rescan Meters"
+    on_press:
+      - lambda: "id(ef_proxy).rescan();"

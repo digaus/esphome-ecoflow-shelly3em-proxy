@@ -1,0 +1,706 @@
+#include "ef_pro3em_proxy.h"
+
+#ifdef USE_ESP32
+
+#include "esphome/core/log.h"
+#include "esphome/core/application.h"
+#include "esphome/components/network/util.h"
+// Client Characteristic Configuration Descriptor (0x2902) for the notify
+// characteristic. ESPHome's create_characteristic() does NOT auto-add a CCCD
+// (unlike NimBLE), so without this a central cannot subscribe to notifications.
+#include "esphome/components/esp32_ble_server/ble_2902.h"
+
+#include <cstring>
+#include <cstdio>
+#include <algorithm>
+
+// ESP-IDF mdns (linked because the node has `mdns:` enabled)
+#include <mdns.h>
+
+// lwIP BSD sockets for the minimal HTTP/1.1 forward
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
+#include <lwip/inet.h>
+
+// ESP-IDF BLE GATT common API for the local-MTU preference (the proven NimBLE
+// sketch set NimBLEDevice::setMTU(500); ESPHome never raises the server MTU, so
+// it stays at the Bluedroid default of 23 unless we ask for more here).
+#include <esp_gatt_common_api.h>
+
+namespace esphome::ef_pro3em_proxy {
+
+using esp32_ble_server::BLECharacteristic;
+using esp32_ble::ESPBTUUID;
+
+ESPHOME_LOG_TAG(TAG, "ef_pro3em_proxy");
+
+// Poll this fast after boot until the first meter is discovered, then back off
+// to rescan_interval_. The first post-boot scan usually comes back empty.
+static constexpr uint32_t STARTUP_SCAN_INTERVAL_MS = 4000;
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+static uint32_t be32(const uint8_t *p, size_t n) {
+  uint32_t v = 0;
+  for (size_t i = 0; i < n; i++)
+    v = (v << 8) | p[i];
+  return v;
+}
+
+static std::string to_lower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+  return s;
+}
+static std::string to_upper(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
+  return s;
+}
+
+// Extract a quoted string value for `key` from a flat JSON string.
+static std::string extract_str(const std::string &json, const char *key) {
+  std::string k = std::string("\"") + key + "\"";
+  auto p = json.find(k);
+  if (p == std::string::npos)
+    return "";
+  auto c = json.find(':', p);
+  if (c == std::string::npos)
+    return "";
+  auto q1 = json.find('"', c + 1);
+  if (q1 == std::string::npos)
+    return "";
+  auto q2 = json.find('"', q1 + 1);
+  if (q2 == std::string::npos)
+    return "";
+  return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
+static std::string extract_method(const std::string &json) { return extract_str(json, "method"); }
+
+// Extract the raw "id" token (numeric or string, as written) to echo it back.
+static std::string extract_id_token(const std::string &json) {
+  auto k = json.find("\"id\"");
+  if (k == std::string::npos)
+    return "0";
+  auto c = json.find(':', k);
+  if (c == std::string::npos)
+    return "0";
+  size_t i = c + 1;
+  while (i < json.size() && json[i] == ' ')
+    i++;
+  size_t j = i;
+  while (j < json.size() && json[j] != ',' && json[j] != '}')
+    j++;
+  std::string t = json.substr(i, j - i);
+  // trim
+  while (!t.empty() && (t.back() == ' ' || t.back() == '\t'))
+    t.pop_back();
+  return t.empty() ? "0" : t;
+}
+
+static void replace_all(std::string &s, const std::string &from, const std::string &to) {
+  if (from.empty())
+    return;
+  size_t pos = 0;
+  while ((pos = s.find(from, pos)) != std::string::npos) {
+    s.replace(pos, from.size(), to);
+    pos += to.size();
+  }
+}
+
+// Heap-allocated hand-off payloads passed by pointer through the FreeRTOS queues
+// between the main loop (BLE context) and the HTTP-forward worker task.
+namespace {
+struct ForwardJob {
+  std::string req;     // raw RPC request frame to POST to /rpc
+  std::string id_tok;  // JSON "id" token, to build an error envelope if needed
+  std::string ip;      // snapshot of target_ip_ at enqueue time
+};
+struct ForwardResult {
+  std::string resp;    // raw forwarded response body ("" on failure)
+  std::string id_tok;  // echoed back so the main loop can build the error envelope
+};
+// Flash-persisted target selection. Fixed-size POD so it fits ESPHome preferences.
+// 64 bytes comfortably holds any Shelly mDNS instance label (~25-40 chars).
+struct TargetPref {
+  char name[64];
+};
+}  // namespace
+
+// ===========================================================================
+// Component lifecycle
+// ===========================================================================
+float EfPro3emProxy::get_setup_priority() const { return setup_priority::AFTER_BLUETOOTH; }
+
+void EfPro3emProxy::setup() {
+  ESP_LOGCONFIG(TAG, "Setting up EcoFlow Pro3EM proxy...");
+  this->server_ = esp32_ble_server::global_ble_server;
+
+  // Match the proven sketch (NimBLEDevice::setMTU(500)): raise the preferred
+  // local MTU so iOS/the EcoFlow app negotiate a large ATT_MTU instead of the
+  // Bluedroid default 23. Runs AFTER_BLUETOOTH, so the stack is already up.
+  esp_err_t mtu_err = esp_ble_gatt_set_local_mtu(500);
+  if (mtu_err != ESP_OK)
+    ESP_LOGW(TAG, "esp_ble_gatt_set_local_mtu(500) failed: %s", esp_err_to_name(mtu_err));
+  else
+    ESP_LOGI(TAG, "Local BLE MTU preference set to 500");
+
+  this->start_forward_worker_();
+
+  // Restore the persisted target selection so a reboot keeps the same meter (and
+  // thus the same EcoFlow identity the user onboarded) instead of auto-picking
+  // whichever meter mDNS happens to find first.
+  this->target_pref_ = global_preferences->make_preference<TargetPref>(fnv1_hash("ef_pro3em_proxy_target"));
+  TargetPref tp{};
+  if (this->target_pref_.load(&tp)) {
+    tp.name[sizeof(tp.name) - 1] = '\0';
+    this->saved_target_ = tp.name;
+    if (!this->saved_target_.empty())
+      ESP_LOGI(TAG, "Restored saved target: %s (waiting for it to be rediscovered)", this->saved_target_.c_str());
+  }
+}
+
+void EfPro3emProxy::save_target_pref_(const std::string &instance) {
+  if (instance == this->saved_target_)
+    return;  // already persisted
+  this->saved_target_ = instance;
+  TargetPref tp{};
+  strncpy(tp.name, instance.c_str(), sizeof(tp.name) - 1);
+  tp.name[sizeof(tp.name) - 1] = '\0';
+  if (this->target_pref_.save(&tp))
+    ESP_LOGD(TAG, "Saved target preference: %s", instance.c_str());
+  else
+    ESP_LOGW(TAG, "Failed to persist target preference");
+}
+
+// Spin up the HTTP-forward worker task and its queues. The forward to the real
+// meter blocks for seconds; keeping it off the main loop stops it from stalling
+// BLE. Results are polled back on the loop in poll_forward_results_().
+void EfPro3emProxy::start_forward_worker_() {
+  this->fwd_req_q_ = xQueueCreate(4, sizeof(ForwardJob *));
+  this->fwd_resp_q_ = xQueueCreate(4, sizeof(ForwardResult *));
+  if (this->fwd_req_q_ == nullptr || this->fwd_resp_q_ == nullptr) {
+    ESP_LOGE(TAG, "forward worker queue alloc failed; forwarding will fall back to inline");
+    return;
+  }
+  BaseType_t ok = xTaskCreate(&EfPro3emProxy::forward_task_, "ef_fwd", 8192, this, 5, &this->fwd_task_);
+  if (ok != pdPASS) {
+    ESP_LOGE(TAG, "forward worker task create failed; forwarding will fall back to inline");
+    this->fwd_task_ = nullptr;
+  }
+}
+
+// Worker task: block on the request queue, run the (blocking) HTTP forward, push
+// the result back. Runs off the main loop, so blocking here is fine.
+void EfPro3emProxy::forward_task_(void *arg) {
+  auto *self = static_cast<EfPro3emProxy *>(arg);
+  for (;;) {
+    ForwardJob *job = nullptr;
+    if (xQueueReceive(self->fwd_req_q_, &job, portMAX_DELAY) != pdTRUE || job == nullptr)
+      continue;
+    auto *res = new ForwardResult();
+    res->id_tok = job->id_tok;
+    res->resp = self->forward_http_(job->req, job->ip);
+    delete job;
+    if (xQueueSend(self->fwd_resp_q_, &res, portMAX_DELAY) != pdTRUE)
+      delete res;
+  }
+}
+
+// Main-loop side: drain finished forwards, rewrite real->ef identity, and deliver
+// over BLE. All BLE operations thus stay on the main loop.
+void EfPro3emProxy::poll_forward_results_() {
+  if (this->fwd_resp_q_ == nullptr)
+    return;
+  ForwardResult *res = nullptr;
+  while (xQueueReceive(this->fwd_resp_q_, &res, 0) == pdTRUE && res != nullptr) {
+    std::string resp = std::move(res->resp);
+    std::string id_tok = std::move(res->id_tok);
+    delete res;
+    if (resp.empty()) {
+      resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
+    } else {
+      this->rewrite_real_to_ef_(resp);
+    }
+    ESP_LOGD(TAG, "  <- forwarded response ready (%u bytes)", (unsigned) resp.size());
+    this->deliver_response_(resp);
+  }
+}
+
+void EfPro3emProxy::dump_config() {
+  ESP_LOGCONFIG(TAG, "EcoFlow Pro3EM proxy:");
+  ESP_LOGCONFIG(TAG, "  EF model: %s  app: %s", this->ef_model_.c_str(), this->ef_app_.c_str());
+  ESP_LOGCONFIG(TAG, "  rescan interval: %u ms", (unsigned) this->rescan_interval_);
+  ESP_LOGCONFIG(TAG, "  current target: %s", this->target_instance_.empty() ? "(none)" : this->target_instance_.c_str());
+}
+
+void EfPro3emProxy::loop() {
+  if (this->server_ == nullptr || !this->server_->is_running())
+    return;
+
+  // Create our Shelly-RPC GATT service once the server is up (improv_ble pattern).
+  if (!this->service_created_) {
+    ESP_LOGD(TAG, "Creating Shelly-RPC BLE service");
+    auto *svc = this->server_->create_service(ESPBTUUID::from_raw(SVC_RPC), /*advertise=*/false);
+    this->ch_data_ = svc->create_characteristic(
+        CH_DATA, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE |
+                     BLECharacteristic::PROPERTY_WRITE_NR);
+    this->ch_rxc_ = svc->create_characteristic(
+        CH_RXC, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+    // A NOTIFY characteristic needs a 0x2902 CCCD so the central can enable
+    // notifications. ESPHome does not add it automatically; the EcoFlow app's
+    // onboarding subscribes to rx_ctl and bails (disconnect right after GATT
+    // discovery, before any RPC) if the subscribe fails. NimBLE added it for us.
+    this->ch_rxc_->add_descriptor(new esp32_ble_server::BLE2902());
+    this->ch_txc_ = svc->create_characteristic(
+        CH_TXC, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+
+    this->ch_txc_->on_write([this](std::span<const uint8_t> data, uint16_t) { this->on_txc_write_(data); });
+    this->ch_data_->on_write([this](std::span<const uint8_t> data, uint16_t) { this->on_data_write_(data); });
+    this->ch_data_->on_read([this](uint16_t) { this->on_data_read_(); });
+
+    this->server_->enqueue_start_service(svc);
+    this->service_created_ = true;
+    return;  // let the stack create the characteristics before anything else
+  }
+
+  // Deliver any forwarded responses that the worker task has finished.
+  this->poll_forward_results_();
+
+  // Periodic mDNS discovery. The first scan right after boot usually returns
+  // nothing (network / mDNS responder not ready yet), so poll quickly until the
+  // first meter shows up, then settle to the configured rescan interval.
+  uint32_t now = App.get_loop_component_start_time();
+  uint32_t interval = this->meters_.empty() ? STARTUP_SCAN_INTERVAL_MS : this->rescan_interval_;
+  if (this->last_scan_ == 0 || (now - this->last_scan_) >= interval) {
+    this->last_scan_ = now;
+    this->mdns_scan_();
+  }
+}
+
+// ===========================================================================
+// BLE GATT framing (central -> us)
+// ===========================================================================
+void EfPro3emProxy::on_txc_write_(std::span<const uint8_t> data) {
+  this->req_expected_ = be32(data.data(), data.size());
+  this->req_buf_.clear();
+  ESP_LOGD(TAG, "[tx_ctl] request length announced = %u", (unsigned) this->req_expected_);
+}
+
+void EfPro3emProxy::on_data_write_(std::span<const uint8_t> data) {
+  ESP_LOGD(TAG, "[data] WRITE %u bytes (buffered=%u / expected=%u)", (unsigned) data.size(),
+           (unsigned) (this->req_buf_.size() + data.size()), (unsigned) this->req_expected_);
+  // Infer the client's chunk size (~ MTU-3) from the largest write we see,
+  // and reuse it to size our read chunks. Avoids needing an MTU event.
+  if (data.size() > this->read_chunk_)
+    this->read_chunk_ = data.size();
+
+  this->req_buf_.append(reinterpret_cast<const char *>(data.data()), data.size());
+  if (this->req_expected_ != 0 && this->req_buf_.size() >= this->req_expected_) {
+    std::string frame = this->req_buf_.substr(0, this->req_expected_);
+    this->req_buf_.erase(0, this->req_expected_);
+    this->req_expected_ = 0;
+    this->handle_request_(frame);
+  }
+}
+
+void EfPro3emProxy::on_data_read_() {
+  ESP_LOGD(TAG, "[data] READ (tx_off=%u / tx_len=%u / chunk=%u)", (unsigned) this->tx_off_,
+           (unsigned) this->tx_buf_.size(), (unsigned) this->read_chunk_);
+  size_t remaining = (this->tx_off_ < this->tx_buf_.size()) ? (this->tx_buf_.size() - this->tx_off_) : 0;
+  size_t chunk = this->read_chunk_ > 0 ? this->read_chunk_ : 20;
+  size_t n = std::min(remaining, chunk);
+  if (n == 0) {
+    this->ch_data_->set_value((const uint8_t *) "", 0);
+    return;
+  }
+  this->ch_data_->set_value(reinterpret_cast<const uint8_t *>(this->tx_buf_.data() + this->tx_off_), n);
+  this->tx_off_ += n;
+}
+
+std::string EfPro3emProxy::local_envelope_(const std::string &id_tok, const std::string &result_json) {
+  return std::string("{\"id\":") + id_tok + ",\"src\":\"" + this->ef_id_ + "\",\"result\":" + result_json + "}";
+}
+
+void EfPro3emProxy::rewrite_real_to_ef_(std::string &s) {
+  if (!this->real_id_.empty())
+    replace_all(s, this->real_id_, this->ef_id_);
+  if (!this->real_mac_upper_.empty())
+    replace_all(s, this->real_mac_upper_, this->ef_mac_);
+  if (!this->real_mac_lower_.empty())
+    replace_all(s, this->real_mac_lower_, to_lower(this->ef_mac_));
+}
+
+void EfPro3emProxy::handle_request_(const std::string &req_json) {
+  std::string method = extract_method(req_json);
+  std::string id_tok = extract_id_token(req_json);
+  ESP_LOGD(TAG, "RPC request method=%s", method.c_str());
+  ESP_LOGV(TAG, "  raw: %s", req_json.c_str());
+
+  std::string resp;
+
+  if (this->ef_id_.empty()) {
+    // No target selected yet -> we cannot usefully answer.
+    resp = std::string("{\"id\":") + id_tok +
+           ",\"error\":{\"code\":-105,\"message\":\"no proxy target selected\"}}";
+
+  } else if (method == "Shelly.GetDeviceInfo") {
+    resp = this->local_envelope_(id_tok, this->ef_dev_info_);
+    ESP_LOGD(TAG, "  -> answered locally (spoofed EcoFlow identity)");
+
+  } else if (method == "WiFi.SetConfig") {
+    std::string ssid = extract_str(req_json, "ssid");
+    if (!ssid.empty())
+      this->fake_ssid_ = ssid;
+    resp = this->local_envelope_(id_tok, "{\"restart_required\":false}");
+    ESP_LOGD(TAG, "  -> WiFi.SetConfig STUBBED (real meter untouched)");
+
+  } else if (method == "WiFi.GetStatus") {
+    std::string ip = "0.0.0.0";
+    for (auto &a : esphome::network::get_ip_addresses()) {
+      if (a.is_set()) {
+        char ipbuf[esphome::network::IP_ADDRESS_BUFFER_SIZE];
+        a.str_to(ipbuf);
+        ip = ipbuf;
+        break;
+      }
+    }
+    std::string ssid_field = this->fake_ssid_.empty() ? "null" : (std::string("\"") + this->fake_ssid_ + "\"");
+    std::string result = std::string("{\"sta_ip\":\"") + ip + "\",\"status\":\"got ip\",\"ssid\":" + ssid_field +
+                         ",\"channel\":11,\"rssi\":-50,\"bssid\":\"00:00:00:00:00:00\",\"sta_ip6\":null}";
+    resp = this->local_envelope_(id_tok, result);
+    ESP_LOGD(TAG, "  -> WiFi.GetStatus STUBBED (fake 'got ip')");
+
+  } else {
+    // Forward to the real meter OFF the main loop: enqueue a job and return now.
+    // poll_forward_results_() rewrites + delivers the response later. This keeps
+    // the seconds-long blocking HTTP call out of the BLE/main-loop context.
+    if (this->fwd_req_q_ != nullptr) {
+      auto *job = new ForwardJob{req_json, id_tok, this->target_ip_};
+      if (xQueueSend(this->fwd_req_q_, &job, 0) == pdTRUE) {
+        ESP_LOGD(TAG, "  -> forwarding to %s (async)", this->target_ip_.c_str());
+        return;  // response delivered later from poll_forward_results_()
+      }
+      delete job;
+      ESP_LOGW(TAG, "  forward queue full; rejecting request");
+      resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy busy\"}}";
+    } else {
+      // Worker never came up (queue/task alloc failed) -> inline fallback.
+      resp = this->forward_http_(req_json, this->target_ip_);
+      if (resp.empty()) {
+        resp = std::string("{\"id\":") + id_tok +
+               ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
+      } else {
+        this->rewrite_real_to_ef_(resp);
+      }
+      ESP_LOGD(TAG, "  -> forwarded to %s (inline fallback)", this->target_ip_.c_str());
+    }
+  }
+
+  ESP_LOGV(TAG, "  resp: %s", resp.c_str());
+  this->deliver_response_(resp);
+}
+
+// Load a response into tx_buf_ and notify rx_ctl with its length. Main loop only.
+void EfPro3emProxy::deliver_response_(const std::string &resp) {
+  this->tx_buf_ = resp;
+  this->tx_off_ = 0;
+  uint32_t len = this->tx_buf_.size();
+  uint8_t lenbuf[4] = {(uint8_t) (len >> 24), (uint8_t) (len >> 16), (uint8_t) (len >> 8), (uint8_t) (len)};
+  this->ch_rxc_->set_value(lenbuf, 4);
+  this->ch_rxc_->notify();
+}
+
+// ===========================================================================
+// identity + advertising
+// ===========================================================================
+void EfPro3emProxy::derive_ef_identity_(const std::string &mac_upper) {
+  this->ef_mac_ = to_upper(mac_upper);
+  std::string mac_lower = to_lower(this->ef_mac_);
+  this->ef_name_ = std::string("EcoFlowPro3EM-") + this->ef_mac_;
+  this->ef_id_ = std::string("ecoflowpro3em-") + mac_lower;
+  this->ef_dev_info_ = std::string("{\"name\":null,\"id\":\"") + this->ef_id_ + "\",\"mac\":\"" + this->ef_mac_ +
+                       "\",\"slot\":1,\"model\":\"" + this->ef_model_ + "\",\"gen\":2,\"fw_id\":\"" + this->ef_fw_ +
+                       "\",\"ver\":\"" + this->ef_ver_ + "\",\"app\":\"" + this->ef_app_ +
+                       "\",\"auth_en\":false,\"auth_domain\":null,\"profile\":\"triphase\"}";
+  // MAC little-endian for the Shelly manufacturer-data block
+  for (int j = 0; j < 6; j++) {
+    char buf[3] = {this->ef_mac_[j * 2], this->ef_mac_[j * 2 + 1], 0};
+    this->mac_le_[5 - j] = (uint8_t) strtol(buf, nullptr, 16);
+  }
+}
+
+void EfPro3emProxy::apply_advertising_() {
+  // Full custom name goes into the scan response (ef_name_ is a stable member,
+  // so the const char* handed to set_name stays valid until the next selection).
+  esp32_ble::global_ble->set_name(this->ef_name_.c_str());
+
+  // Also set the GAP Device Name characteristic (0x2A00). ESPHome leaves this at
+  // the node name ("ecoflow-proxy"); the NimBLE sketch set it to the EcoFlow name
+  // via NimBLEDevice::init(). The EcoFlow app reads 0x2A00 after connecting and
+  // rejects the device when it does not match the EcoFlow identity.
+  esp_err_t name_err = esp_ble_gap_set_device_name(this->ef_name_.c_str());
+  if (name_err != ESP_OK)
+    ESP_LOGW(TAG, "esp_ble_gap_set_device_name failed: %s", esp_err_to_name(name_err));
+
+  // Shelly Gen2 manufacturer data: company 2985 (A9 0B) + 01 05 00 0B <model=0x3A Pro3EM> 10 0A <MAC LE>.
+  std::vector<uint8_t> mfr = {0xA9, 0x0B, 0x01, 0x05, 0x00, 0x0B, 0x3A, 0x10, 0x0A};
+  mfr.insert(mfr.end(), this->mac_le_, this->mac_le_ + 6);
+
+  // set_manufacturer_data() restarts advertising, which re-reads device_name()
+  // -> both the new name and manufacturer data go on air together.
+  // Manufacturer data stays in the PRIMARY advertising packet; the complete name
+  // goes into the scan response (same layout a genuine Shelly uses). The EcoFlow
+  // app reads the scan-response name during active scanning.
+  this->server_->set_manufacturer_data(mfr);
+
+  // Claim one advertising reference the first time we have an identity. Without
+  // it the server's advertising_ref_count_ is 0 (our service is runtime-only, so
+  // advertising_required_ was compiled to false), and advertising_refresh() stops
+  // advertising instead of starting it. With the reference held, every later
+  // refresh (name/manufacturer-data change) restarts advertising with our data.
+  if (!this->advertising_started_) {
+    esp32_ble::global_ble->advertising_start();
+    this->advertising_started_ = true;
+  }
+
+  ESP_LOGI(TAG, "Advertising as '%s' (proxying %s @ %s)", this->ef_name_.c_str(), this->target_instance_.c_str(),
+           this->target_ip_.c_str());
+}
+
+std::string EfPro3emProxy::status_string() const {
+  if (this->target_instance_.empty()) {
+    if (this->meters_.empty())
+      return "Searching for 3EM meters...";
+    return "Idle - " + std::to_string(this->meters_.size()) + " meter(s) found, none selected";
+  }
+  // e.g. "Advertising EcoFlowPro3EM-AABBCCDDEEFF -> 192.168.1.50 (2 found)"
+  return "Advertising " + this->ef_name_ + " -> " + this->target_ip_ + " (" +
+         std::to_string(this->meters_.size()) + " found)";
+}
+
+std::string EfPro3emProxy::status_short() const {
+  if (!this->target_instance_.empty())
+    return "Advertising";
+  return this->meters_.empty() ? "Searching" : "Idle";
+}
+
+bool EfPro3emProxy::select_target(const std::string &instance) {
+  auto it = this->meters_.find(instance);
+  if (it == this->meters_.end()) {
+    ESP_LOGW(TAG, "select_target: '%s' not in discovery list", instance.c_str());
+    return false;
+  }
+  // Idempotent: if this target is already active, do NOT re-derive identity or
+  // restart advertising. A needless advertising restart drops any in-progress
+  // EcoFlow onboarding, and the web/HA select can re-issue the same value (page
+  // load, state restore) several times.
+  if (instance == this->target_instance_) {
+    return true;
+  }
+
+  const DiscoveredMeter &m = it->second;
+  this->target_instance_ = m.instance;
+  this->target_ip_ = m.ip;
+  this->real_id_ = to_lower(m.instance);
+  this->real_mac_upper_ = to_upper(m.mac);
+  this->real_mac_lower_ = to_lower(m.mac);
+
+  this->derive_ef_identity_(this->real_mac_upper_);
+  this->apply_advertising_();
+  this->save_target_pref_(m.instance);
+  return true;
+}
+
+// ===========================================================================
+// minimal HTTP POST /rpc over a raw lwIP socket
+// ===========================================================================
+std::string EfPro3emProxy::forward_http_(const std::string &req_json, const std::string &ip) {
+  if (ip.empty())
+    return "";
+
+  int sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (sock < 0) {
+    ESP_LOGW(TAG, "socket() failed");
+    return "";
+  }
+
+  struct timeval tv;
+  tv.tv_sec = 4;
+  tv.tv_usec = 0;
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  struct sockaddr_in dest;
+  memset(&dest, 0, sizeof(dest));
+  dest.sin_family = AF_INET;
+  dest.sin_port = htons(80);
+  inet_aton(ip.c_str(), &dest.sin_addr);
+
+  if (::connect(sock, (struct sockaddr *) &dest, sizeof(dest)) != 0) {
+    ESP_LOGW(TAG, "connect(%s:80) failed", ip.c_str());
+    ::close(sock);
+    return "";
+  }
+
+  std::string reqline = std::string("POST /rpc HTTP/1.1\r\n") + "Host: " + ip + "\r\n" +
+                        "Content-Type: application/json\r\n" + "Content-Length: " + std::to_string(req_json.size()) +
+                        "\r\n" + "Connection: close\r\n\r\n" + req_json;
+
+  if (::send(sock, reqline.data(), reqline.size(), 0) < 0) {
+    ESP_LOGW(TAG, "send() failed");
+    ::close(sock);
+    return "";
+  }
+
+  // Read the whole response (Connection: close -> read until EOF).
+  std::string raw;
+  char buf[512];
+  while (true) {
+    int r = ::recv(sock, buf, sizeof(buf), 0);
+    if (r > 0) {
+      raw.append(buf, r);
+      if (raw.size() > 64 * 1024)  // safety cap
+        break;
+    } else {
+      break;  // 0 = closed, <0 = timeout/error
+    }
+  }
+  ::close(sock);
+
+  auto hdr_end = raw.find("\r\n\r\n");
+  if (hdr_end == std::string::npos)
+    return "";
+  return raw.substr(hdr_end + 4);
+}
+
+// ===========================================================================
+// mDNS discovery
+// ===========================================================================
+void EfPro3emProxy::mdns_scan_() {
+  mdns_result_t *results = nullptr;
+  esp_err_t err = mdns_query_ptr("_shelly", "_tcp", 2000, 20, &results);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "mdns_query_ptr failed: %d", err);
+    return;
+  }
+
+  size_t before = this->meters_.size();
+  for (mdns_result_t *r = results; r != nullptr; r = r->next) {
+    if (r->instance_name == nullptr)
+      continue;
+    std::string instance = r->instance_name;
+
+    // IPv4 of this result
+    std::string ip;
+    for (mdns_ip_addr_t *a = r->addr; a != nullptr; a = a->next) {
+      if (a->addr.type == ESP_IPADDR_TYPE_V4) {
+        char ipbuf[16];
+        esp_ip4_addr_t v4 = a->addr.u_addr.ip4;
+        snprintf(ipbuf, sizeof(ipbuf), IPSTR, IP2STR(&v4));
+        ip = ipbuf;
+        break;
+      }
+    }
+    if (ip.empty())
+      continue;
+
+    // TXT "app" if present
+    std::string app;
+    for (size_t i = 0; i < r->txt_count; i++) {
+      if (r->txt[i].key != nullptr && std::string(r->txt[i].key) == "app" && r->txt[i].value != nullptr) {
+        app = r->txt[i].value;
+        break;
+      }
+    }
+
+    // Filter to the 3-phase EM family: app contains "3EM" (Pro3EM, Pro3EMEF,
+    // 3EM Gen3 ...). Fall back to the instance label when no app TXT is present.
+    std::string hay = to_upper(!app.empty() ? app : instance);
+    if (hay.find("3EM") == std::string::npos)
+      continue;
+
+    // MAC = token after the last '-' in the instance label.
+    std::string mac;
+    auto dash = instance.find_last_of('-');
+    if (dash != std::string::npos && instance.size() - dash - 1 == 12)
+      mac = to_upper(instance.substr(dash + 1));
+    if (mac.size() != 12)
+      continue;  // cannot derive a usable identity
+
+    DiscoveredMeter m;
+    m.instance = instance;
+    m.ip = ip;
+    m.mac = mac;
+    m.app = app;
+    bool is_new = this->meters_.find(instance) == this->meters_.end();
+    this->meters_[instance] = m;
+    if (is_new)
+      ESP_LOGI(TAG, "Discovered 3EM meter: %s @ %s (app=%s)", instance.c_str(), ip.c_str(),
+               app.empty() ? "?" : app.c_str());
+  }
+  mdns_query_results_free(results);
+
+#ifdef USE_SELECT
+  // Publish options to the select FIRST, so the following publish_state() uses
+  // a valid option (otherwise the select rejects it with "Invalid option").
+  if (this->meters_.size() != before)
+    this->publish_select_options_();
+#endif
+
+  // Auto-select while nothing is chosen yet. Prefer the persisted target (the
+  // meter the user onboarded) so a reboot keeps the same EcoFlow identity. If a
+  // saved target exists but hasn't been rediscovered yet, WAIT for it rather than
+  // grabbing a different meter. With no saved target (first-ever setup), fall back
+  // to the first discovered meter. The user can override via the web UI / HA select.
+  if (this->target_instance_.empty() && !this->meters_.empty()) {
+    std::string pick;
+    if (!this->saved_target_.empty()) {
+      if (this->meters_.count(this->saved_target_) != 0)
+        pick = this->saved_target_;  // saved meter is back -> restore it
+      // else: keep waiting for the saved meter to appear
+    } else {
+      pick = this->meters_.begin()->first;  // no saved choice yet -> first found
+    }
+    if (!pick.empty()) {
+      this->select_target(pick);
+#ifdef USE_SELECT
+      if (this->target_select_ != nullptr)
+        this->target_select_->publish_state(this->target_instance_);
+#endif
+    }
+  }
+}
+
+#ifdef USE_SELECT
+void EfPro3emProxy::publish_select_options_() {
+  if (this->target_select_ == nullptr)
+    return;
+  // SelectTraits stores const char* that must outlive the select; the meters_
+  // map keys are stable storage (we never erase), so point at their c_str().
+  FixedVector<const char *> opts;
+  opts.init(this->meters_.size());
+  for (auto &kv : this->meters_)
+    opts.push_back(kv.first.c_str());
+  this->target_select_->traits.set_options(opts);
+  ESP_LOGD(TAG, "Published %u target option(s) to the select", (unsigned) opts.size());
+  if (!this->target_instance_.empty())
+    this->target_select_->publish_state(this->target_instance_);
+}
+#endif
+
+void EfPro3emProxy::rescan() {
+  this->last_scan_ = 0;  // force a scan on the next loop
+}
+
+#ifdef USE_SELECT
+void EfTargetSelect::control(const std::string &value) {
+  if (this->parent_ != nullptr && this->parent_->select_target(value))
+    this->publish_state(value);
+}
+void EfTargetSelect::dump_config() { LOG_SELECT("", "EcoFlow proxy target", this); }
+#endif
+
+}  // namespace esphome::ef_pro3em_proxy
+
+#endif  // USE_ESP32
