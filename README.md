@@ -43,7 +43,13 @@ touched.
 |-------|--------|
 | Shelly `Pro3EM` (Gen2, `/rpc`) | ✅ working |
 | Shelly `3EM Gen3` (`/rpc`) | ✅ working |
+| Shelly `Pro 3EM Gen4` incl. `-120` / `-400` / `-3CT63` variants (`/rpc`) | 🧪 expected to work, untested |
+| Shelly `3EM-63 Gen4` / `3EM-63 Slim Gen4` (`/rpc`) | 🧪 expected to work, untested |
 | Shelly `3EM` **Gen1** (ESP8266, legacy REST, no `/rpc`) | ⛔ not supported — see *Roadmap* |
+
+Gen4 meters speak the same `/rpc` API family as Gen2/Gen3 and are picked up by
+the generic `3EM` mDNS filter, so no code changes are required. They have not
+been verified against a real device yet — reports welcome.
 
 ## Requirements
 
