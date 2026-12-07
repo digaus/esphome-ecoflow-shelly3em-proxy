@@ -88,6 +88,11 @@ select:
   - platform: ef_pro3em_proxy
     ef_pro3em_proxy_id: ef_proxy
     name: "Proxy Target"
+
+switch:
+  - platform: ef_pro3em_proxy
+    ef_pro3em_proxy_id: ef_proxy
+    name: "BLE"
 ```
 
 ### Configuration options (`ef_pro3em_proxy`)
@@ -102,6 +107,8 @@ select:
 | `lan_mode` | `direct` | `direct`: no LAN server, identical to earlier versions. `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP, see *LAN RPC interface*. |
 | `rpc_port` | `80` | Port of the Shelly RPC server (`proxy` only). |
 | `notify_interval` | `1s` | How often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). |
+| `ble_mode` | `on_demand` | `on_demand`: the BLE stack is off after boot; turn it on with the BLE switch (needed for EcoFlow onboarding); it turns itself off after `ble_timeout`. `always`: BLE on from boot, no auto-off (behaviour before this option existed). `on_demand` requires `switch: - platform: ef_pro3em_proxy`. |
+| `ble_timeout` | `10min` | `on_demand` only: BLE turns off this long after it was switched on or after the last BLE client disconnected; never while a client is connected. `0s` = never; otherwise 10s – 24h. |
 
 `ef_model` and `ef_app` default to values captured from a genuine EcoFlow ×
 Shelly meter (2025); `ef_fw` and `ef_ver` default to the current Pro3EMEF stable
@@ -128,10 +135,18 @@ validation) and logs a warning. The real meter's MQTT state is shown by the
 "Meter MQTT" text sensor (polled every 60 s; `connected` / `disconnected` /
 `unknown`). The proxy never reboots or reconfigures the meter on its own.
 
-**WiFi and Bluetooth share one radio:** on the ESP32, an active BLE connection
-can keep WiFi from (re)connecting (`Auth Expired` in the log). When WiFi has
-been down for more than 2 s, the proxy therefore stops BLE advertising and
-disconnects BLE clients until WiFi is back.
+**WiFi and Bluetooth share one radio:** on the ESP32 the running BLE stack slows
+WiFi down (measured: ping avg 663 ms with BLE on vs 39 ms with BLE off), and an
+active BLE connection can keep WiFi from (re)connecting (`Auth Expired` in the
+log). Therefore BLE runs **on demand** by default: switch **BLE** on before
+onboarding in the EcoFlow app; it switches itself off `ble_timeout` (10 min)
+after the last BLE client disconnected, and is off again after every reboot.
+While BLE is on and WiFi has been down for more than 2 s, the proxy stops BLE
+advertising and disconnects BLE clients until WiFi is back. The status text
+shows `BLE off` while the stack is off. Only one `ef_pro3em_proxy` switch is
+allowed (config validation); do not combine it with your own `ble.enable` /
+`ble.disable` automations (the proxy follows them, but its timer then starts
+over).
 
 ### First-time setup
 
@@ -141,8 +156,7 @@ disconnects BLE clients until WiFi is back.
 2. Open the node's web UI (port 80; port 8080 if you enabled `lan_mode: proxy`)
    or Home Assistant. Wait for mDNS to
    discover your meter(s), then pick one in the **Proxy Target** dropdown.
-3. In the EcoFlow app, add a *Shelly Pro3EM* energy meter and let it onboard the
-   proxy over Bluetooth. The selection is persisted across reboots.
+3. Turn on the **BLE** switch, then add a *Shelly Pro3EM* energy meter in the EcoFlow app and let it onboard the proxy over Bluetooth. The selection is persisted across reboots; BLE switches itself off again afterwards.
 
 ## LAN RPC interface (opt-in: `lan_mode: proxy`)
 
@@ -215,7 +229,7 @@ BLE as well) or keep `lan_mode: direct`.
 Instead of forwarding to a real Shelly, the ESP can **be** the meter: add the
 `ef_pro3em_meter:` block (see `ef-pro3em-meter.yaml`). The ESP then answers the
 EcoFlow app (BLE) and LAN clients (HTTP/WebSocket, `lan_mode: proxy`) from its
-own `em:0` / `emdata:0` values. No mDNS discovery, no target select, no
+own `em:0` / `emdata:0` values. BLE is on demand here too (BLE switch, see above). No mDNS discovery, no target select, no
 forwarding.
 
 **Status:** core only. There is no real data source yet: the example feeds a
