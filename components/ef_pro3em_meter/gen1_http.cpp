@@ -31,20 +31,34 @@ using Clock = std::chrono::steady_clock;
 
 static constexpr size_t INITIAL_RESERVE = 4096;
 
-// Waits until fd is readable (want_write=false) or writable; false on timeout/error.
-static bool wait_fd(int fd, bool want_write, Clock::time_point deadline) {
-  const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
-  if (left <= 0)
-    return false;
-  fd_set set;
-  FD_ZERO(&set);
-  FD_SET(fd, &set);
-  struct timeval tv {};
-  tv.tv_sec = static_cast<time_t>(left / 1000000);
-  tv.tv_usec = static_cast<suseconds_t>(left % 1000000);
-  // ::select -- inside namespace esphome, plain `select` names the ESPHome select component.
-  const int n = ::select(fd + 1, want_write ? nullptr : &set, want_write ? &set : nullptr, nullptr, &tv);
-  return n > 0;
+enum class Wait { READY, TIMEOUT, FAILED };
+
+// Waits until fd is readable (want_write=false) or writable. Retries on EINTR
+// with the remaining time; any other select() failure is FAILED (-> IO_ERROR), not TIMEOUT.
+static Wait wait_fd(int fd, bool want_write, Clock::time_point deadline) {
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
+    if (left <= 0)
+      return Wait::TIMEOUT;
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    struct timeval tv {};
+    tv.tv_sec = static_cast<time_t>(left / 1000000);
+    tv.tv_usec = static_cast<suseconds_t>(left % 1000000);
+    // ::select -- inside namespace esphome, plain `select` names the ESPHome select component.
+    const int n = ::select(fd + 1, want_write ? nullptr : &set, want_write ? &set : nullptr, nullptr, &tv);
+    if (n > 0)
+      return Wait::READY;
+    if (n == 0)
+      return Wait::TIMEOUT;
+    if (errno != EINTR)
+      return Wait::FAILED;
+  }
+}
+
+static FetchStatus wait_status(Wait w) {
+  return w == Wait::TIMEOUT ? FetchStatus::TIMEOUT : FetchStatus::IO_ERROR;
 }
 
 static FetchStatus exchange_(int fd, const char *ipv4, uint16_t port, const std::string &request,
@@ -58,8 +72,9 @@ static FetchStatus exchange_(int fd, const char *ipv4, uint16_t port, const std:
   if (::connect(fd, reinterpret_cast<struct sockaddr *>(&dest), sizeof(dest)) != 0) {
     if (errno != EINPROGRESS)
       return FetchStatus::CONNECT_FAILED;
-    if (!wait_fd(fd, true, deadline))
-      return FetchStatus::TIMEOUT;
+    const Wait w = wait_fd(fd, true, deadline);
+    if (w != Wait::READY)
+      return wait_status(w);
     int err = 0;
     socklen_t len = sizeof(err);
     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0)
@@ -70,9 +85,12 @@ static FetchStatus exchange_(int fd, const char *ipv4, uint16_t port, const std:
     const ssize_t w = ::send(fd, request.data() + sent, request.size() - sent, 0);
     if (w > 0) {
       sent += static_cast<size_t>(w);
+    } else if (w < 0 && errno == EINTR) {
+      continue;
     } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (!wait_fd(fd, true, deadline))
-        return FetchStatus::TIMEOUT;
+      const Wait ws = wait_fd(fd, true, deadline);
+      if (ws != Wait::READY)
+        return wait_status(ws);
     } else {
       return FetchStatus::IO_ERROR;
     }
@@ -91,9 +109,12 @@ static FetchStatus exchange_(int fd, const char *ipv4, uint16_t port, const std:
         return FetchStatus::OK;
     } else if (r == 0) {
       return FetchStatus::OK;  // Connection: close -> EOF ends the response
+    } else if (errno == EINTR) {
+      continue;
     } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      if (!wait_fd(fd, false, deadline))
-        return FetchStatus::TIMEOUT;
+      const Wait ws = wait_fd(fd, false, deadline);
+      if (ws != Wait::READY)
+        return wait_status(ws);
     } else {
       return FetchStatus::IO_ERROR;
     }

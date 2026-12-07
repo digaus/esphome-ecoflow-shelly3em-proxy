@@ -72,6 +72,7 @@ class Gen1Source : public EmSource {
   bool last_ok_{true};
   Kind last_fail_kind_{Kind::SAMPLE};
   int last_fail_detail_{0};
+  const char *last_fail_why_{nullptr};  // BAD_STATUS_JSON reason (static string, pointer compare)
   uint32_t ok_count_{0};
   uint32_t fail_count_{0};
   bool stack_logged_{false};

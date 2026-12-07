@@ -152,13 +152,16 @@ void Gen1Source::log_failure_(const Result &r) {
     detail = static_cast<int>(r.fetch);
   else if (r.kind == Kind::HTTP_STATUS)
     detail = r.http_status;
-  if (!this->last_ok_ && r.kind == this->last_fail_kind_ && detail == this->last_fail_detail_) {
+  const char *why = r.kind == Kind::BAD_STATUS_JSON ? r.why : nullptr;
+  if (!this->last_ok_ && r.kind == this->last_fail_kind_ && detail == this->last_fail_detail_ &&
+      why == this->last_fail_why_) {
     ESP_LOGV(TAG, "Gen1 poll failed again (%u failures)", (unsigned) this->fail_count_);
     return;  // same failure as last time: already logged
   }
   this->last_ok_ = false;
   this->last_fail_kind_ = r.kind;
   this->last_fail_detail_ = detail;
+  this->last_fail_why_ = why;
   const char *h = this->host_.c_str();
   switch (r.kind) {
     case Kind::FETCH_FAILED:

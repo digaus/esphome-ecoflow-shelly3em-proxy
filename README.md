@@ -218,7 +218,7 @@ EcoFlow app (BLE) and LAN clients (HTTP/WebSocket, `lan_mode: proxy`) from its
 own `em:0` / `emdata:0` values. No mDNS discovery, no target select, no
 forwarding.
 
-**Status:** core only. Data source: Shelly 3EM **Gen1** over HTTP
+**Status:** preview. Data source: Shelly 3EM **Gen1** over HTTP
 (`shelly_gen1:`, see below). The example `ef-pro3em-meter.yaml` feeds a fixed
 test sample from a lambda (`id(virt_meter).publish_sample(...)`, behind the
 "Test Feed" switch). Home Assistant sensors and an MQTT connection to the

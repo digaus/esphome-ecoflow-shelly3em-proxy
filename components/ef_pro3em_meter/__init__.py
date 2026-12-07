@@ -84,7 +84,7 @@ GEN1_SCHEMA = cv.All(
                 ),
             ),
             cv.Inclusive(CONF_USERNAME, "gen1_auth"): _gen1_username,
-            cv.Inclusive(CONF_PASSWORD, "gen1_auth"): cv.string_strict,
+            cv.Inclusive(CONF_PASSWORD, "gen1_auth"): cv.sensitive(cv.string_strict),
         }
     ),
     _consume_gen1_socket,

@@ -125,6 +125,13 @@ int main(int argc, char **argv) {
     CHECK_EQ(body, std::string("{\"a\":1}"));
     CHECK(!parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc\r\n", &st, &body));
     CHECK(!parse_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n", &st, &body));
+    // malformed chunk sizes: negative, size_t-max, overflow (> 16 hex digits)
+    {
+      const std::string H = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+      CHECK(!parse_http_response(H + "-1\r\nab\r\n0\r\n\r\n", &st, &body));
+      CHECK(!parse_http_response(H + "ffffffffffffffff\r\nab\r\n0\r\n\r\n", &st, &body));
+      CHECK(!parse_http_response(H + "ffffffffffffffffffff\r\nab\r\n0\r\n\r\n", &st, &body));
+    }
   }
 
   // --- http_response_complete (http_exchange stops without waiting for EOF) ---
@@ -136,6 +143,12 @@ int main(int argc, char **argv) {
   CHECK(http_response_complete("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"));
   CHECK(!http_response_complete("HTTP/1.0 200 OK\r\nContent-Type: x\r\n\r\n{\"a\":1}"));  // no length: EOF decides
   CHECK(!http_response_complete("HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nabc"));      // malformed: EOF/timeout
+  {
+    const std::string H = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    CHECK(!http_response_complete(H + "-1\r\nab\r\n0\r\n\r\n"));
+    CHECK(!http_response_complete(H + "ffffffffffffffff\r\nab\r\n0\r\n\r\n"));
+    CHECK(!http_response_complete(H + "ffffffffffffffffffff\r\nab\r\n0\r\n\r\n"));
+  }
 
   // --- parse_gen1_typical (docs-shaped fixture) ---
   {
