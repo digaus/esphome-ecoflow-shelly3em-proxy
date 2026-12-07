@@ -149,10 +149,10 @@ Afterwards the web UI is at `http://<esp>:8080/`; any other `GET` on port 80
 
 | Endpoint | Behaviour |
 |----------|-----------|
-| `POST /rpc` | Body = JSON-RPC frame (max 4096 bytes). Answer `200` with the full frame `{"id":…,"src":"<ef id>","result":…}` or `…"error":…}`. `400` empty body, `413` body too large, `408` body not received within ~3 s. |
+| `POST /rpc` | Body = JSON-RPC frame (max 4096 bytes). Answer `200` with the full frame `{"id":…,"src":"<ef id>","result":…}` or `…"error":…}`. `400` empty body, `413` body too large, `408` body not received within ~3–5 s. |
 | `GET /rpc/<Method>?k=v&…` | Query parameters become `params` (JSON literals such as numbers, `true`/`false`/`null`, `{…}`, `[…]`, `"…"` are taken as-is, everything else as string). Answer `200` with only the `result` value; on an RPC error the `error` object with status `500` (the exact status a real Shelly uses is not documented and not yet confirmed on a device). |
 | `GET /shelly` | Device info, same content as the `Shelly.GetDeviceInfo` result. |
-| `ws://<esp>/rpc` | WebSocket, one JSON-RPC frame per text message. Clients send `"src":"<client id>"`; answers carry `"dst":"<client id>"`. After a client has sent at least one frame with `src`, it gets `NotifyStatus` frames (`{"src":"<ef id>","dst":…,"method":"NotifyStatus","params":{"ts":…,"em:0":{…},"emdata:0":{…}}}`) every `notify_interval`. Plain `GET /rpc` without WebSocket upgrade is not supported (same as a real device). Binary frames close the session. |
+| `ws://<esp>/rpc` | WebSocket, one JSON-RPC frame per text message. Clients send `"src":"<client id>"`; answers carry `"dst":"<client id>"`. After a client has sent at least one frame with `src`, it gets `NotifyStatus` frames (`{"src":"<ef id>","dst":…,"method":"NotifyStatus","params":{"ts":…,"em:0":{…},"emdata:0":{…}}}`) every `notify_interval`. A plain `GET /rpc` without WebSocket upgrade gets `400` (`WebSocket upgrade required`). Binary and fragmented messages close the session, as does a frame that is not fully received within ~3 s. PING is answered; unsolicited PONG is ignored. |
 
 For all RPC endpoints the ESP answers `503` (`{"code":-114,"message":"proxy busy"}`)
 when its request queue is full and `504` (`"proxy timeout"`) when no answer
@@ -167,7 +167,14 @@ replaced by the ESP's IP.
 - 6 s is a practical bound, not a guarantee: all forwards (BLE, LAN,
   `NotifyStatus` polling) share one worker, so under load a caller can get
   `504` while the meter's answer arrives later (it is then discarded).
-- At most 4 simultaneous LAN connections.
+- At most 4 simultaneous LAN connections. A further connection closes the least
+  recently active one, which can be a WebSocket client (a WebSocket client counts
+  as active whenever it sends a frame or receives one, e.g. `NotifyStatus`).
+- A WebSocket client that stops reading is disconnected after its first failed
+  send (up to ~5 s, during which port 80 stalls).
+- PING/CLOSE control frames are read by ESP-IDF itself with only a 2 s timeout per
+  read, so a LAN client trickling such a frame byte by byte can stall port 80 for
+  a few minutes. Data frames are bounded to ~3 s.
 
 **Security:** in `proxy` mode any client on your LAN can call every RPC of the
 real meter through the ESP (including `Sys.Reboot` or `Shelly.FactoryReset`),

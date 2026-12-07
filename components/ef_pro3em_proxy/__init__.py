@@ -125,4 +125,6 @@ async def to_code(config):
         # Registered only for proxy: direct builds stay identical to the pre-LAN firmware.
         include_builtin_idf_component("esp_http_server")
         add_idf_sdkconfig_option("CONFIG_HTTPD_WS_SUPPORT", True)
+        # ws_post_handshake_cb: registers WebSocket sessions right after the handshake.
+        add_idf_sdkconfig_option("CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT", True)
         cg.add_define("USE_EF_LAN_RPC")

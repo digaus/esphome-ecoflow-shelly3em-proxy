@@ -36,6 +36,10 @@ enum class InboundKind : uint8_t { RPC, WS_OPEN, WS_CLOSE };
 // Posted by the httpd task, consumed on the main loop. Heap-allocated, passed by pointer.
 // Producer contract (drain_inbound_ relies on it):
 //   WS_OPEN / WS_CLOSE: origin.ws_fd = the socket fd (frame and the rest unused).
+//                       WS_OPEN right after the handshake, WS_CLOSE when that
+//                       session closes; either can be lost to a full queue
+//                       (the main loop registers on the first RPC frame, and a
+//                       send to a closed fd reports WS_CLOSE again).
 //   RPC over WS:        origin.transport = WS and origin.ws_fd = the socket fd
 //                       (ws_src is filled in on the main loop from the frame's "src").
 //   RPC over HTTP:      origin.transport = HTTP_POST / HTTP_GET and origin.http = reply slot.
