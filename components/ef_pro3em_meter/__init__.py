@@ -3,15 +3,18 @@ import logging
 import esphome.codegen as cg
 from esphome.components.ef_pro3em_proxy import EfPro3emProxy
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_PLATFORM
+from esphome.const import CONF_ID, CONF_PLATFORM, CONF_SENSORS
 import esphome.final_validate as fv
+
+from .source_sensors import SENSORS_SCHEMA, final_validate_sensors, sensors_to_code
 
 _LOGGER = logging.getLogger(__name__)
 
 # Virtual meter backend for ef_pro3em_proxy: the ESP itself answers the Shelly
 # RPC (BLE + LAN) from an in-RAM em:0 / emdata:0 model instead of forwarding to
-# a real meter. Data sources (Gen1 HTTP, HA sensors) plug in via EmSource
-# (PLAN_B2 / PLAN_B3), the ESP MQTT client via MqttLink (PLAN_B4).
+# a real meter. Data sources plug in via EmSource: Gen1 HTTP (PLAN_B2) and
+# ESPHome / HA sensors (PLAN_B3, source_sensors.py); the ESP MQTT client via
+# MqttLink (PLAN_B4).
 DEPENDENCIES = ["ef_pro3em_proxy"]
 CODEOWNERS = ["@local"]
 MULTI_CONF = False
@@ -40,6 +43,16 @@ def _identity_mac(value):
     return mac
 
 
+def _check_update_interval(config):
+    sensors = config.get(CONF_SENSORS)
+    if sensors is not None and sensors["update_interval"] >= config[CONF_STALE_TIMEOUT]:
+        raise cv.Invalid(
+            "sensors: update_interval must be shorter than stale_timeout "
+            "(the source re-publishes unchanged values at update_interval)"
+        )
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
@@ -64,9 +77,11 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_ON_STALE, default="zero"): cv.enum(
                 STALE_POLICIES, lower=True
             ),
+            cv.Exclusive(CONF_SENSORS, "source"): SENSORS_SCHEMA,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     cv.only_on_esp32,
+    _check_update_interval,
 )
 
 
@@ -84,6 +99,8 @@ def _final_validate(config):
             "ef_pro3em_meter: ef_pro3em_proxy 'lan_mode' is not 'proxy', so the "
             "virtual meter answers over BLE only (no HTTP/WebSocket RPC)."
         )
+    if CONF_SENSORS in config:
+        final_validate_sensors(config[CONF_SENSORS])
     return config
 
 
@@ -107,3 +124,6 @@ async def to_code(config):
     cg.add(var.set_frequency(config[CONF_FREQUENCY]))
     cg.add(var.set_stale_timeout(config[CONF_STALE_TIMEOUT]))
     cg.add(var.set_on_stale(config[CONF_ON_STALE]))
+
+    if CONF_SENSORS in config:
+        await sensors_to_code(var, config[CONF_SENSORS], config[CONF_STALE_TIMEOUT])
