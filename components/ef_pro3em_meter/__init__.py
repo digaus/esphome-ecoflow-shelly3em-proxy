@@ -1,0 +1,103 @@
+import logging
+
+import esphome.codegen as cg
+from esphome.components.ef_pro3em_proxy import EfPro3emProxy
+import esphome.config_validation as cv
+from esphome.const import CONF_ID, CONF_PLATFORM
+import esphome.final_validate as fv
+
+_LOGGER = logging.getLogger(__name__)
+
+# Virtual meter backend for ef_pro3em_proxy: the ESP itself answers the Shelly
+# RPC (BLE + LAN) from an in-RAM em:0 / emdata:0 model instead of forwarding to
+# a real meter. Data sources (Gen1 HTTP, HA sensors) plug in via EmSource
+# (PLAN_B2 / PLAN_B3), the ESP MQTT client via MqttLink (PLAN_B4).
+DEPENDENCIES = ["ef_pro3em_proxy"]
+CODEOWNERS = ["@local"]
+MULTI_CONF = False
+
+CONF_EF_PRO3EM_PROXY_ID = "ef_pro3em_proxy_id"
+CONF_IDENTITY_MAC = "identity_mac"
+CONF_NOMINAL_VOLTAGE = "nominal_voltage"
+CONF_FREQUENCY = "frequency"
+CONF_STALE_TIMEOUT = "stale_timeout"
+CONF_ON_STALE = "on_stale"
+
+ef_pro3em_meter_ns = cg.esphome_ns.namespace("ef_pro3em_meter")
+EfPro3emMeter = ef_pro3em_meter_ns.class_("EfPro3emMeter", cg.Component)
+StalePolicy = ef_pro3em_meter_ns.enum("StalePolicy", is_class=True)
+STALE_POLICIES = {"zero": StalePolicy.ZERO, "hold": StalePolicy.HOLD}
+
+
+def _identity_mac(value):
+    value = cv.string(value)
+    mac = value.replace(":", "").replace("-", "").upper()
+    if len(mac) != 12 or any(c not in "0123456789ABCDEF" for c in mac):
+        raise cv.Invalid(
+            "identity_mac must be 12 hex digits, e.g. \"AABBCCDDEEFF\" or "
+            "\"AA:BB:CC:DD:EE:FF\" (quote it in YAML)"
+        )
+    return mac
+
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(EfPro3emMeter),
+            cv.GenerateID(CONF_EF_PRO3EM_PROXY_ID): cv.use_id(EfPro3emProxy),
+            cv.Optional(CONF_IDENTITY_MAC): _identity_mac,
+            cv.Optional(CONF_NOMINAL_VOLTAGE, default=230.0): cv.float_range(
+                min=100.0, max=400.0
+            ),
+            cv.Optional(CONF_FREQUENCY, default=50.0): cv.float_range(
+                min=45.0, max=65.0
+            ),
+            cv.Optional(
+                CONF_STALE_TIMEOUT, default="15s"
+            ): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_ON_STALE, default="zero"): cv.enum(
+                STALE_POLICIES, lower=True
+            ),
+        }
+    ).extend(cv.COMPONENT_SCHEMA),
+    cv.only_on_esp32,
+)
+
+
+def _final_validate(config):
+    full = fv.full_config.get()
+    for sel in full.get("select") or []:
+        if sel.get(CONF_PLATFORM) == "ef_pro3em_proxy":
+            raise cv.Invalid(
+                "ef_pro3em_meter: remove 'select: - platform: ef_pro3em_proxy'. "
+                "It chooses a real meter to forward to; the virtual meter has none."
+            )
+    proxy = full.get("ef_pro3em_proxy") or {}
+    if proxy.get("lan_mode") != "proxy":
+        _LOGGER.warning(
+            "ef_pro3em_meter: ef_pro3em_proxy 'lan_mode' is not 'proxy', so the "
+            "virtual meter answers over BLE only (no HTTP/WebSocket RPC)."
+        )
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+
+async def to_code(config):
+    # Compiles the RpcBackend seam into ef_pro3em_proxy. Builds without this
+    # component never see it (forward build stays size-identical: RAM and Flash).
+    cg.add_define("USE_EF_RPC_BACKEND")
+    var = cg.new_Pvariable(config[CONF_ID])
+    await cg.register_component(var, config)
+
+    proxy = await cg.get_variable(config[CONF_EF_PRO3EM_PROXY_ID])
+    cg.add(var.set_proxy(proxy))
+    cg.add(proxy.set_backend(var))
+
+    if CONF_IDENTITY_MAC in config:
+        cg.add(var.set_identity_mac(config[CONF_IDENTITY_MAC]))
+    cg.add(var.set_nominal_voltage(config[CONF_NOMINAL_VOLTAGE]))
+    cg.add(var.set_frequency(config[CONF_FREQUENCY]))
+    cg.add(var.set_stale_timeout(config[CONF_STALE_TIMEOUT]))
+    cg.add(var.set_on_stale(config[CONF_ON_STALE]))
