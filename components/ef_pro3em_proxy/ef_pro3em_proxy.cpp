@@ -239,13 +239,14 @@ void EfPro3emProxy::route_response_(const RpcOrigin &origin, std::string resp) {
         delete p;
       break;
     }
-    case RpcTransport::WS: {
-      std::string out = inject_dst(resp, origin.ws_src);
-      // Task 3: ws send (LAN server not implemented yet).
-      ESP_LOGW(TAG, "WS response for fd=%d dropped (%u bytes): no WS transport", origin.ws_fd,
-               (unsigned) out.size());
+    case RpcTransport::WS:
+#ifdef USE_EF_LAN_RPC
+      this->rpc_server_.ws_send(origin.ws_fd, inject_dst(resp, origin.ws_src));
+#else
+      // Unreachable: WS origins only exist with the LAN server (lan_mode: proxy).
+      ESP_LOGW(TAG, "WS response for fd=%d dropped: LAN RPC not compiled in", origin.ws_fd);
+#endif
       break;
-    }
     case RpcTransport::INTERNAL:
       // Task 4: on_internal_result_.
       ESP_LOGD(TAG, "internal RPC result dropped (%u bytes): no consumer", (unsigned) resp.size());
@@ -270,9 +271,32 @@ void EfPro3emProxy::dump_config() {
   ESP_LOGCONFIG(TAG, "  EF model: %s  app: %s", this->ef_model_.c_str(), this->ef_app_.c_str());
   ESP_LOGCONFIG(TAG, "  rescan interval: %u ms", (unsigned) this->rescan_interval_);
   ESP_LOGCONFIG(TAG, "  current target: %s", this->target_instance_.empty() ? "(none)" : this->target_instance_.c_str());
+  ESP_LOGCONFIG(TAG, "  LAN mode: %s", this->lan_mode_ == LanMode::PROXY ? "proxy" : "direct");
+#ifdef USE_EF_LAN_RPC
+  if (this->lan_mode_ == LanMode::PROXY)
+    ESP_LOGCONFIG(TAG, "  Shelly RPC port: %u  web_server port: %u", this->rpc_port_, this->web_port_);
+#endif
 }
 
 void EfPro3emProxy::loop() {
+#ifdef USE_EF_LAN_RPC
+  // Lazy server start: setup() runs AFTER_BLUETOOTH, before WiFi brings up lwIP,
+  // and httpd_start() binds sockets synchronously. is_setup_complete() makes this
+  // independent of setup priorities (Application::setup() already calls loop() of
+  // set-up components while a later one blocks). INADDR_ANY also covers the AP phase.
+  if (this->lan_mode_ == LanMode::PROXY && !this->rpc_server_started_ && App.is_setup_complete()) {
+    uint32_t t = App.get_loop_component_start_time();
+    if (static_cast<int32_t>(t - this->rpc_server_retry_at_) >= 0) {
+      if (this->rpc_server_.start(this->rpc_port_, this->web_port_, this->inbound_q_)) {
+        this->rpc_server_started_ = true;
+        ESP_LOGI(TAG, "Shelly RPC server listening on :%u", this->rpc_port_);
+      } else {
+        ESP_LOGE(TAG, "Shelly RPC server start failed; retrying in 5 s");
+        this->rpc_server_retry_at_ = t + 5000;
+      }
+    }
+  }
+#endif
   // Transport-independent work first: LAN RPC must not depend on the BLE gate.
   this->drain_inbound_();
   // Deliver any forwarded responses that the worker task has finished.

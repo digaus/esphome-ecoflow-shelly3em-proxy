@@ -46,6 +46,10 @@ ef_pro3em_proxy:
   id: ef_proxy
   # EF identity fields default to the captured EFPEM values; override if needed.
   rescan_interval: 30s
+  # LAN Shelly RPC (HTTP + WebSocket on port 80). Opt-in; requires moving the
+  # web UI first:  web_server: { port: 8080 }
+  # lan_mode: proxy
+  # notify_interval: 1s
 
 select:
   - platform: ef_pro3em_proxy

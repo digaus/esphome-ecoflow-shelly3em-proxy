@@ -50,6 +50,7 @@
 #include <freertos/queue.h>
 
 #include "rpc_types.h"
+#include "shelly_rpc_server.h"  // empty unless USE_EF_LAN_RPC (lan_mode: proxy)
 
 namespace esphome::ef_pro3em_proxy {
 
@@ -208,6 +209,12 @@ class EfPro3emProxy : public Component {
   uint16_t web_port_{0};
   QueueHandle_t inbound_q_{nullptr};
   std::map<int, std::string> ws_clients_;  // fd -> client src ("" until known)
+#ifdef USE_EF_LAN_RPC
+  // LAN Shelly-RPC server (proxy mode). Started lazily from loop(), never in setup().
+  ShellyRpcServer rpc_server_;
+  bool rpc_server_started_{false};
+  uint32_t rpc_server_retry_at_{0};
+#endif
 
   // WiFi stub state
   std::string fake_ssid_;

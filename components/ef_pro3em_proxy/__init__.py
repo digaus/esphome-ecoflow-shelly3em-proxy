@@ -1,7 +1,13 @@
 import esphome.codegen as cg
+from esphome.components import socket
+from esphome.components.esp32 import (
+    add_idf_sdkconfig_option,
+    include_builtin_idf_component,
+)
 import esphome.config_validation as cv
-from esphome.const import CONF_ID
+from esphome.const import CONF_ID, CONF_PORT
 from esphome.core import CORE
+import esphome.final_validate as fv
 
 # Drives ESPHome's built-in Bluedroid BLE server (esp32_ble_server) directly,
 # plus mDNS discovery and the network IP for the WiFi stub.
@@ -14,9 +20,31 @@ CONF_EF_MODEL = "ef_model"
 CONF_EF_FW = "ef_fw"
 CONF_EF_VER = "ef_ver"
 CONF_EF_APP = "ef_app"
+CONF_LAN_MODE = "lan_mode"
+CONF_RPC_PORT = "rpc_port"
+CONF_NOTIFY_INTERVAL = "notify_interval"
 
 ef_pro3em_proxy_ns = cg.esphome_ns.namespace("ef_pro3em_proxy")
 EfPro3emProxy = ef_pro3em_proxy_ns.class_("EfPro3emProxy", cg.Component)
+
+# proxy: Shelly RPC (HTTP + WebSocket) served on the ESP's own LAN IP.
+# direct: no LAN server -- identical to the pre-LAN firmware (default).
+LanMode = ef_pro3em_proxy_ns.enum("LanMode", is_class=True)
+LAN_MODES = {"proxy": LanMode.PROXY, "direct": LanMode.DIRECT}
+
+
+def _consume_proxy_sockets(config):
+    # Only proxy mode opens sockets, so direct builds keep the old lwIP sizing.
+    # 5 TCP = up to 4 LAN clients + the concurrent outbound forward socket;
+    # 2 UDP = httpd control socket pair.
+    if config[CONF_LAN_MODE] == "proxy":
+        socket.consume_sockets(5, "ef_pro3em_proxy")(config)
+        socket.consume_sockets(
+            1, "ef_pro3em_proxy", socket.SocketType.TCP_LISTEN
+        )(config)
+        socket.consume_sockets(2, "ef_pro3em_proxy", socket.SocketType.UDP)(config)
+    return config
+
 
 # Defaults are the identity fields captured from a real EcoFlow x Shelly meter.
 CONFIG_SCHEMA = cv.All(
@@ -33,10 +61,42 @@ CONFIG_SCHEMA = cv.All(
             ): cv.string,
             cv.Optional(CONF_EF_VER, default="1.4.4-pro3emefprod0"): cv.string,
             cv.Optional(CONF_EF_APP, default="Pro3EMEF"): cv.string,
+            cv.Optional(CONF_LAN_MODE, default="direct"): cv.enum(
+                LAN_MODES, lower=True
+            ),
+            cv.Optional(CONF_RPC_PORT, default=80): cv.port,
+            cv.Optional(
+                CONF_NOTIFY_INTERVAL, default="1s"
+            ): cv.positive_time_period_milliseconds,
         }
     ).extend(cv.COMPONENT_SCHEMA),
+    _consume_proxy_sockets,
     cv.only_on_esp32,
 )
+
+
+def _final_validate(config):
+    if config[CONF_LAN_MODE] != "proxy":
+        return config
+    full = fv.full_config.get()
+    web = full.get("web_server")
+    if web is not None and web.get(CONF_PORT, 80) == config[CONF_RPC_PORT]:
+        raise cv.Invalid(
+            f"ef_pro3em_proxy lan_mode 'proxy' serves the Shelly RPC on port {config[CONF_RPC_PORT]}, "
+            "which web_server also uses. Set 'web_server: port: 8080' (or another free port), "
+            "or set 'lan_mode: direct'."
+        )
+    # captive_portal without web_server: web_server_base keeps its hard-coded port 80
+    # (only web_server calls set_port).
+    if web is None and "captive_portal" in full and config[CONF_RPC_PORT] == 80:
+        raise cv.Invalid(
+            "ef_pro3em_proxy lan_mode 'proxy' needs port 80, which captive_portal uses when no "
+            "web_server is configured. Add 'web_server: port: 8080', or set 'lan_mode: direct'."
+        )
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config):
@@ -52,3 +112,14 @@ async def to_code(config):
     cg.add(var.set_ef_fw(config[CONF_EF_FW]))
     cg.add(var.set_ef_ver(config[CONF_EF_VER]))
     cg.add(var.set_ef_app(config[CONF_EF_APP]))
+
+    cg.add(var.set_lan_mode(config[CONF_LAN_MODE]))
+    cg.add(var.set_rpc_port(config[CONF_RPC_PORT]))
+    cg.add(var.set_notify_interval(config[CONF_NOTIFY_INTERVAL]))
+    web = CORE.config.get("web_server")
+    cg.add(var.set_web_port(web.get(CONF_PORT, 80) if web is not None else 0))
+    if config[CONF_LAN_MODE] == "proxy":
+        # Registered only for proxy: direct builds stay identical to the pre-LAN firmware.
+        include_builtin_idf_component("esp_http_server")
+        add_idf_sdkconfig_option("CONFIG_HTTPD_WS_SUPPORT", True)
+        cg.add_define("USE_EF_LAN_RPC")
