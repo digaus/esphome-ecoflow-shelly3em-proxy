@@ -1,5 +1,6 @@
 #include "ef_pro3em_proxy.h"
 #include "rpc_util.h"
+#include "ecoflow_ca.h"
 
 #ifdef USE_ESP32
 
@@ -38,6 +39,8 @@ ESPHOME_LOG_TAG(TAG, "ef_pro3em_proxy");
 // Poll this fast after boot until the first meter is discovered, then back off
 // to rescan_interval_. The first post-boot scan usually comes back empty.
 static constexpr uint32_t STARTUP_SCAN_INTERVAL_MS = 4000;
+// Observation-only poll of the real meter's MQTT.GetStatus.
+static constexpr uint32_t MQTT_STATUS_INTERVAL_MS = 60000;
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -57,6 +60,7 @@ struct ForwardJob {
   std::string id_tok;  // JSON "id" token, to build an error envelope if needed
   std::string ip;      // snapshot of target_ip_ at enqueue time
   RpcOrigin origin;    // where the answer must go (passed through unchanged)
+  bool ecoflow_ca{false};  // MQTT.SetConfig: install EcoFlow CA + rewrite ssl_ca first
 };
 struct ForwardResult {
   std::string resp;    // raw forwarded response body ("" on failure)
@@ -151,7 +155,8 @@ void EfPro3emProxy::forward_task_(void *arg) {
     res->id_tok = job->id_tok;
     res->ip = job->ip;
     res->origin = std::move(job->origin);
-    res->resp = self->forward_http_(job->req, job->ip);
+    const std::string req = job->ecoflow_ca ? self->install_ecoflow_ca_(job->req, job->ip) : job->req;
+    res->resp = self->forward_http_(req, job->ip);
     delete job;
     if (xQueueSend(self->fwd_resp_q_, &res, portMAX_DELAY) != pdTRUE)
       delete res;
@@ -248,6 +253,10 @@ void EfPro3emProxy::route_response_(const RpcOrigin &origin, std::string resp) {
 #endif
       break;
     case RpcTransport::INTERNAL:
+      if (origin.internal == InternalKind::MQTT_STATUS) {
+        this->on_mqtt_status_result_(resp);
+        break;
+      }
 #ifdef USE_EF_LAN_RPC
       this->on_internal_result_(resp);
 #else
@@ -280,6 +289,7 @@ void EfPro3emProxy::notify_tick_() {
     return;
   RpcOrigin origin;
   origin.transport = RpcTransport::INTERNAL;
+  origin.internal = InternalKind::NOTIFY_STATUS;
   auto *job = new ForwardJob{"{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"Shelly.GetStatus\"}", "0", this->target_ip_,
                              std::move(origin)};
   if (xQueueSend(this->fwd_req_q_, &job, 0) != pdTRUE) {
@@ -314,6 +324,41 @@ void EfPro3emProxy::on_internal_result_(const std::string &resp) {
   }
 }
 #endif
+
+// Observation only (both lan_modes): poll the real meter's MQTT.GetStatus through
+// the shared forward worker every MQTT_STATUS_INTERVAL_MS, at most one in flight.
+void EfPro3emProxy::mqtt_status_tick_() {
+  if (this->fwd_task_ == nullptr || this->target_ip_.empty() || this->mqtt_poll_pending_)
+    return;
+  const uint32_t now = App.get_loop_component_start_time();
+  // Do not occupy the single worker with a poll against a rebooting meter: the
+  // app's post-reboot WiFi.GetStatus / MQTT.GetStatus forwards must not queue behind it.
+  if (static_cast<int32_t>(now - this->mqtt_poll_hold_until_) < 0)
+    return;
+  if (!this->mqtt_poll_now_ && now - this->last_mqtt_poll_ < MQTT_STATUS_INTERVAL_MS)
+    return;
+  RpcOrigin origin;
+  origin.transport = RpcTransport::INTERNAL;
+  origin.internal = InternalKind::MQTT_STATUS;
+  auto *job = new ForwardJob{"{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"MQTT.GetStatus\"}", "0", this->target_ip_,
+                             std::move(origin)};
+  if (xQueueSend(this->fwd_req_q_, &job, 0) != pdTRUE) {
+    delete job;  // worker busy: retry next loop
+    return;
+  }
+  this->mqtt_poll_pending_ = true;
+  this->mqtt_poll_now_ = false;
+  this->last_mqtt_poll_ = now;
+}
+
+void EfPro3emProxy::on_mqtt_status_result_(const std::string &resp) {
+  this->mqtt_poll_pending_ = false;
+  auto c = mqtt_status_connected(resp);
+  std::string s = !c.has_value() ? "unknown" : (*c ? "connected" : "disconnected");
+  if (s != this->meter_mqtt_)
+    ESP_LOGI(TAG, "Meter MQTT: %s", s.c_str());
+  this->meter_mqtt_ = std::move(s);
+}
 
 // First assigned IP of this node (same lookup WiFi.GetStatus always used), "" if none.
 std::string EfPro3emProxy::own_ip_() const {
@@ -362,6 +407,7 @@ void EfPro3emProxy::loop() {
   this->drain_inbound_();
   // Deliver any forwarded responses that the worker task has finished.
   this->poll_forward_results_();
+  this->mqtt_status_tick_();
 #ifdef USE_EF_LAN_RPC
   this->notify_tick_();
 #endif
@@ -518,10 +564,19 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
     // the seconds-long blocking HTTP call out of the BLE/main-loop context.
     // Gate on the task, not just the queue: if xTaskCreate failed the queues
     // exist but nothing would ever consume the job.
+    const bool ca = mqtt_setconfig_wants_ecoflow_ca(req_json);
     if (this->fwd_task_ != nullptr) {
       auto *job = new ForwardJob{req_json, id_tok, this->target_ip_, std::move(origin)};
+      job->ecoflow_ca = ca;
       if (xQueueSend(this->fwd_req_q_, &job, 0) == pdTRUE) {
         ESP_LOGD(TAG, "  -> forwarding to %s (async)", this->target_ip_.c_str());
+        if (ca)
+          ESP_LOGI(TAG, "  -> MQTT.SetConfig: installing EcoFlow CA on the meter first");
+        if (method_lc == "shelly.reboot") {
+          // Fresh MQTT status right after the hold-off, not during the reboot.
+          this->mqtt_poll_hold_until_ = App.get_loop_component_start_time() + 10000;
+          this->mqtt_poll_now_ = true;
+        }
         return;  // response delivered later from poll_forward_results_()
       }
       origin = std::move(job->origin);  // take it back for the error answer
@@ -536,7 +591,8 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
       resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy busy\"}}";
     } else {
       // Worker never came up (queue alloc or task create failed) -> inline fallback.
-      resp = this->forward_http_(req_json, this->target_ip_);
+      resp = this->forward_http_(ca ? this->install_ecoflow_ca_(req_json, this->target_ip_) : req_json,
+                                 this->target_ip_);
       if (resp.empty()) {
         resp = std::string("{\"id\":") + id_tok +
                ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
@@ -648,6 +704,9 @@ bool EfPro3emProxy::select_target(const std::string &instance) {
   if (instance == this->target_instance_) {
     return true;
   }
+  // New meter: its MQTT state is unknown until the next poll (immediately).
+  this->meter_mqtt_ = "unknown";
+  this->mqtt_poll_now_ = true;
 
   const DiscoveredMeter &m = it->second;
   this->target_instance_ = m.instance;
@@ -660,6 +719,23 @@ bool EfPro3emProxy::select_target(const std::string &instance) {
   this->apply_advertising_();
   this->save_target_pref_(m.instance);
   return true;
+}
+
+// Upload the EcoFlow CA bundle to the meter and rewrite ssl_ca (see header).
+// Runs in the worker task (or the BLE inline fallback), never on the async path's
+// main loop.
+std::string EfPro3emProxy::install_ecoflow_ca_(const std::string &req, const std::string &ip) {
+  static constexpr size_t CHUNK = 1024;
+  bool ok = false;
+  std::string out = install_ca_and_rewrite(
+      req, std::string(ECOFLOW_CA_BUNDLE), CHUNK,
+      [this, &ip](const std::string &frame) { return this->forward_http_(frame, ip); }, &ok);
+  if (ok)
+    ESP_LOGI(TAG, "  EcoFlow CA installed on %s (%u bytes); MQTT ssl_ca -> user_ca.pem", ip.c_str(),
+             (unsigned) (sizeof(ECOFLOW_CA_BUNDLE) - 1));
+  else
+    ESP_LOGW(TAG, "  EcoFlow CA upload to %s failed; MQTT ssl_ca -> \"*\" (TLS without validation)", ip.c_str());
+  return out;
 }
 
 // ===========================================================================

@@ -79,6 +79,12 @@ text_sensor:
     lambda: |-
       std::string ip = id(ef_proxy).backend_ip();
       return ip.empty() ? std::string("-") : ip;
+  - platform: template
+    name: "Meter MQTT"
+    id: proxy_meter_mqtt
+    update_interval: 5s
+    lambda: |-
+      return id(ef_proxy).meter_mqtt_status();
 
 # Count of discovered 3EM meters (handy to see mDNS working at a glance).
 sensor:

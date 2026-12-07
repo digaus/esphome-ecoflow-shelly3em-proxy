@@ -115,6 +115,19 @@ app build expects different ones. The previous capture values were
 in responses from the real meter is blanked. Update the real meter's firmware
 directly on the meter (its own web UI or the Shelly app).
 
+**EcoFlow cloud (MQTT):** with the 2.2.1 identity the EcoFlow app configures the
+real meter for `mqtt-e.ecoflow.com:8893` with `ssl_ca: "ca.pem"`. That broker uses
+a private EcoFlow CA which only the genuine EcoFlow firmware ships, so a standard
+meter could not connect. When the proxy forwards such an `MQTT.SetConfig`, it
+first uploads the EcoFlow CA (root + intermediate, public certificates taken from
+the Pro3EMEF firmware) to the real meter via `Shelly.PutUserCA` and sets
+`ssl_ca: "user_ca.pem"` — the meter then connects with full certificate
+validation. This replaces any CA you had stored in the meter's `user_ca.pem`.
+Other EcoFlow servers/ports (e.g. `:8883`, public certificate) are left untouched. If the upload fails, it falls back to `ssl_ca: "*"` (TLS without
+validation) and logs a warning. The real meter's MQTT state is shown by the
+"Meter MQTT" text sensor (polled every 60 s; `connected` / `disconnected` /
+`unknown`). The proxy never reboots or reconfigures the meter on its own.
+
 ### First-time setup
 
 1. Flash the example config to your ESP32. It boots into a WiFi AP

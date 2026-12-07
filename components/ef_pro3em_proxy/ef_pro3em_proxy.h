@@ -112,6 +112,9 @@ class EfPro3emProxy : public Component {
   const std::string &backend_ip() const { return this->target_ip_; }      // real meter IP or ""
   // Number of discovered 3EM meters.
   size_t meter_count() const { return this->meters_.size(); }
+  // Real meter's MQTT state from the periodic MQTT.GetStatus poll (observation only):
+  // "connected" / "disconnected" / "unknown".
+  const std::string &meter_mqtt_status() const { return this->meter_mqtt_; }
 
  protected:
   // ---- BLE GATT framing (central -> us) ----
@@ -142,6 +145,11 @@ class EfPro3emProxy : public Component {
 
   // ---- forwarding / stubs ----
   std::string forward_http_(const std::string &req_json, const std::string &ip);
+  // Worker/inline context (never the main loop's BLE path directly): upload the
+  // EcoFlow CA bundle to the meter at `ip` and return `req` with ssl_ca rewritten
+  // to "user_ca.pem", or to "*" if the upload failed. Returns `req` unchanged if
+  // the rewrite is impossible (should not happen for frames that matched).
+  std::string install_ecoflow_ca_(const std::string &req, const std::string &ip);
   std::string local_envelope_(const std::string &id_tok, const std::string &result_json);
   // real_ip: the meter IP the response came from (quoted occurrences are replaced
   // by our own IP in proxy mode).
@@ -224,6 +232,16 @@ class EfPro3emProxy : public Component {
   bool notify_pending_{false};
   uint32_t notify_backoff_until_{0};
 #endif
+
+  // Real meter's MQTT state (both lan_modes): one internal MQTT.GetStatus poll in
+  // flight at most, every 60 s, held off for 10 s after a forwarded Shelly.Reboot.
+  void mqtt_status_tick_();
+  void on_mqtt_status_result_(const std::string &resp);
+  std::string meter_mqtt_{"unknown"};
+  uint32_t last_mqtt_poll_{0};
+  bool mqtt_poll_pending_{false};
+  bool mqtt_poll_now_{true};
+  uint32_t mqtt_poll_hold_until_{0};  // no poll right after a forwarded Shelly.Reboot
 
   // WiFi stub state
   std::string fake_ssid_;

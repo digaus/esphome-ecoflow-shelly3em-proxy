@@ -25,11 +25,16 @@ struct HttpReply {
   HttpReply &operator=(const HttpReply &) = delete;
 };
 
+// Which internal poll an INTERNAL origin belongs to.
+enum class InternalKind : uint8_t { NOTIFY_STATUS, MQTT_STATUS };
+
 struct RpcOrigin {
   RpcTransport transport{RpcTransport::BLE};
   std::shared_ptr<HttpReply> http;  // HTTP_POST / HTTP_GET
   int ws_fd{-1};                    // WS
   std::string ws_src;               // WS: client "src" to echo as "dst"
+  // Keep LAST: RpcOrigin{t, reply, -1, ""} is brace-initialised positionally.
+  InternalKind internal{InternalKind::NOTIFY_STATUS};  // INTERNAL only
 };
 
 enum class InboundKind : uint8_t { RPC, WS_OPEN, WS_CLOSE };
