@@ -156,6 +156,8 @@ class EfPro3emProxy : public Component {
   bool wifi_down_{false};          // WiFi currently observed down
   uint32_t wifi_down_start_{0};    // when it went down (wrap-safe elapsed compare)
   bool ble_paused_{false};         // advertising released + clients closed
+  uint32_t ble_close_last_{0};     // last client-close pass while paused (wrap-safe elapsed compare)
+  uint8_t close_ble_clients_();    // request close of all current clients; returns how many
 
   // ---- forwarding / stubs ----
   std::string forward_http_(const std::string &req_json, const std::string &ip);
@@ -270,6 +272,7 @@ class EfPro3emProxy : public Component {
   uint32_t last_scan_{0};
   mdns_search_once_t *mdns_search_{nullptr};  // in-flight async query, nullptr if none
   bool scan_now_{true};                       // start a scan on the next loop (boot / rescan())
+  bool mdns_start_failed_{false};             // last mdns_query_async_new failed -> back off
 
   // Persisted target selection (survives reboot). saved_target_ is the instance
   // label last chosen; on boot we wait for it to be rediscovered and reselect it

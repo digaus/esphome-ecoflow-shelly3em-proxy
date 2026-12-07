@@ -47,6 +47,8 @@ static constexpr uint32_t MQTT_STATUS_INTERVAL_MS = 60000;
 static constexpr uint32_t MQTT_REBOOT_HOLD_MS = 10000;  // no MQTT poll this long after a forwarded Shelly.Reboot
 // Pause BLE (advertising + clients) once WiFi has been down this long.
 static constexpr uint32_t WIFI_DOWN_BLE_PAUSE_MS = 2000;
+// While BLE is paused, re-close any (late or not yet closed) client this often.
+static constexpr uint32_t BLE_PAUSED_CLOSE_RETRY_MS = 1000;
 #ifdef USE_EF_LAN_RPC
 static constexpr uint32_t NOTIFY_BACKOFF_MS = 5000;
 #endif
@@ -469,10 +471,21 @@ void EfPro3emProxy::loop() {
   // The query is asynchronous: start it here, collect the results on a later loop.
   this->mdns_poll_scan_();
   uint32_t now = App.get_loop_component_start_time();
-  uint32_t interval = this->meters_.empty() ? STARTUP_SCAN_INTERVAL_MS : this->rescan_interval_;
-  if ((this->scan_now_ || (now - this->last_scan_) >= interval) && this->mdns_start_scan_()) {
-    this->scan_now_ = false;  // consumed only when a query really started
-    this->last_scan_ = now;
+  // After a failed mdns_query_async_new, back off STARTUP_SCAN_INTERVAL_MS (also
+  // for a pending rescan(), which stays pending) instead of retrying every loop.
+  const bool backoff = this->mdns_start_failed_;
+  uint32_t interval = (this->meters_.empty() || backoff) ? STARTUP_SCAN_INTERVAL_MS : this->rescan_interval_;
+  const bool due = (this->scan_now_ && !backoff) || (now - this->last_scan_) >= interval;
+  if (due) {
+    if (this->mdns_start_scan_()) {
+      this->scan_now_ = false;  // consumed only when a query really started
+      this->last_scan_ = now;
+      this->mdns_start_failed_ = false;
+    } else if (this->mdns_search_ == nullptr) {
+      // Start failed (not merely a query still in flight).
+      this->mdns_start_failed_ = true;
+      this->last_scan_ = now;
+    }
   }
 }
 
@@ -722,8 +735,18 @@ void EfPro3emProxy::wifi_ble_guard_() {
     }
     return;
   }
-  if (!this->wifi_seen_up_ || this->ble_paused_)
+  if (!this->wifi_seen_up_)
     return;
+  if (this->ble_paused_) {
+    // Catch clients whose CONNECT arrived after the pause and retry failed closes.
+    if (now - this->ble_close_last_ >= BLE_PAUSED_CLOSE_RETRY_MS) {
+      this->ble_close_last_ = now;
+      const uint8_t n = this->close_ble_clients_();
+      if (n > 0)
+        ESP_LOGW(TAG, "BLE paused: close requested for %u remaining client(s)", (unsigned) n);
+    }
+    return;
+  }
   if (!this->wifi_down_) {
     this->wifi_down_ = true;
     this->wifi_down_start_ = now;
@@ -736,16 +759,27 @@ void EfPro3emProxy::wifi_ble_guard_() {
     esp32_ble::global_ble->advertising_stop();
     this->advertising_started_ = false;
   }
-  // Copy the ids first: closing a connection can update the server's list.
-  const uint8_t n = this->server_->get_client_count();
-  uint16_t ids[USE_ESP32_BLE_MAX_CONNECTIONS];
-  for (uint8_t i = 0; i < n && i < USE_ESP32_BLE_MAX_CONNECTIONS; i++)
-    ids[i] = this->server_->get_clients()[i];
-  for (uint8_t i = 0; i < n && i < USE_ESP32_BLE_MAX_CONNECTIONS; i++)
-    esp_ble_gatts_close(this->server_->get_gatts_if(), ids[i]);
-  ESP_LOGW(TAG, "WiFi down >%us: BLE paused (advertising stopped, %u client(s) disconnected)",
+  this->ble_close_last_ = now;
+  const uint8_t n = this->close_ble_clients_();
+  ESP_LOGW(TAG, "WiFi down >%us: BLE paused (advertising stopped, close requested for %u client(s))",
            (unsigned) (WIFI_DOWN_BLE_PAUSE_MS / 1000), (unsigned) n);
 #endif
+}
+
+uint8_t EfPro3emProxy::close_ble_clients_() {
+  // Copy the ids first: closing a connection can update the server's list.
+  uint8_t n = this->server_->get_client_count();
+  if (n > USE_ESP32_BLE_MAX_CONNECTIONS)
+    n = USE_ESP32_BLE_MAX_CONNECTIONS;
+  uint16_t ids[USE_ESP32_BLE_MAX_CONNECTIONS];
+  for (uint8_t i = 0; i < n; i++)
+    ids[i] = this->server_->get_clients()[i];
+  for (uint8_t i = 0; i < n; i++) {
+    const esp_err_t err = esp_ble_gatts_close(this->server_->get_gatts_if(), ids[i]);
+    if (err != ESP_OK)
+      ESP_LOGW(TAG, "esp_ble_gatts_close(conn %u) failed: %s", (unsigned) ids[i], esp_err_to_name(err));
+  }
+  return n;
 }
 
 std::string EfPro3emProxy::status_string() const {
@@ -892,7 +926,7 @@ bool EfPro3emProxy::mdns_start_scan_() {
     return false;  // previous query still running -> retry next loop
   this->mdns_search_ = mdns_query_async_new(nullptr, "_shelly", "_tcp", MDNS_TYPE_PTR, 2000, 20, nullptr);
   if (this->mdns_search_ == nullptr) {
-    ESP_LOGD(TAG, "mdns_query_async_new failed; retrying");
+    ESP_LOGD(TAG, "mdns_query_async_new failed; retrying in %us", (unsigned) (STARTUP_SCAN_INTERVAL_MS / 1000));
     return false;
   }
   return true;
