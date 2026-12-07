@@ -123,8 +123,17 @@ bool ShellyRpcServer::start(uint16_t port, uint16_t web_port, QueueHandle_t inbo
   }
 
   // First match wins. GET /rpc (WebSocket) goes between POST /rpc and GET /rpc/*.
+  // handle_ws_control_frames = false: httpd answers PING and CLOSE itself; the
+  // handler only sees data frames.
   const httpd_uri_t handlers[] = {
       {.uri = "/rpc", .method = HTTP_POST, .handler = &ShellyRpcServer::post_rpc_, .user_ctx = this},
+      {.uri = "/rpc",
+       .method = HTTP_GET,
+       .handler = &ShellyRpcServer::ws_rpc_,
+       .user_ctx = this,
+       .is_websocket = true,
+       .handle_ws_control_frames = false,
+       .supported_subprotocol = nullptr},
       {.uri = "/rpc/*", .method = HTTP_GET, .handler = &ShellyRpcServer::get_rpc_method_, .user_ctx = this},
       {.uri = "/shelly", .method = HTTP_GET, .handler = &ShellyRpcServer::get_shelly_, .user_ctx = this},
       {.uri = "/*", .method = HTTP_GET, .handler = &ShellyRpcServer::redirect_, .user_ctx = this},
@@ -250,6 +259,38 @@ esp_err_t ShellyRpcServer::get_shelly_(httpd_req_t *req) {
   auto *self = static_cast<ShellyRpcServer *>(req->user_ctx);
   // Routed through the dispatcher: proxy state is never read from the httpd task.
   return self->answer_get_(req, frame_from_get("Shelly.GetDeviceInfo", "", self->next_id_++));
+}
+
+// WebSocket /rpc: one JSON-RPC frame per text message. Plain GET /rpc without
+// Upgrade is not supported (same as a real device).
+esp_err_t ShellyRpcServer::ws_rpc_(httpd_req_t *req) {
+  auto *self = static_cast<ShellyRpcServer *>(req->user_ctx);
+  int fd = httpd_req_to_sockfd(req);
+  if (req->method == HTTP_GET) {  // handshake just completed
+    if (!self->post_(new InboundMsg{InboundKind::WS_OPEN, "", RpcOrigin{RpcTransport::WS, nullptr, fd, ""}}))
+      ESP_LOGW(TAG, "inbound queue full, WS open fd=%d not registered", fd);
+    return ESP_OK;
+  }
+  httpd_ws_frame_t f{};
+  f.type = HTTPD_WS_TYPE_TEXT;
+  esp_err_t err = httpd_ws_recv_frame(req, &f, 0);  // length only
+  if (err != ESP_OK)
+    return err;
+  if (f.len == 0)
+    return ESP_OK;
+  // Unread binary/continuation payload would desync the stream: close the session.
+  if (f.type != HTTPD_WS_TYPE_TEXT)
+    return ESP_FAIL;
+  if (f.len > MAX_BODY)
+    return ESP_FAIL;  // httpd closes the session
+  std::string buf(f.len, '\0');
+  f.payload = reinterpret_cast<uint8_t *>(buf.data());
+  err = httpd_ws_recv_frame(req, &f, f.len);
+  if (err != ESP_OK)
+    return err;
+  if (!self->post_(new InboundMsg{InboundKind::RPC, std::move(buf), RpcOrigin{RpcTransport::WS, nullptr, fd, ""}}))
+    ESP_LOGW(TAG, "inbound queue full, WS frame dropped");
+  return ESP_OK;
 }
 
 esp_err_t ShellyRpcServer::redirect_(httpd_req_t *req) {

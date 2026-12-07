@@ -214,6 +214,13 @@ class EfPro3emProxy : public Component {
   ShellyRpcServer rpc_server_;
   bool rpc_server_started_{false};
   uint32_t rpc_server_retry_at_{0};
+  // NotifyStatus to subscribed WS clients: one internal Shelly.GetStatus poll in
+  // flight at most, every notify_interval_, 5 s back-off after a failed poll.
+  void notify_tick_();
+  void on_internal_result_(const std::string &resp);
+  uint32_t last_notify_{0};
+  bool notify_pending_{false};
+  uint32_t notify_backoff_until_{0};
 #endif
 
   // WiFi stub state

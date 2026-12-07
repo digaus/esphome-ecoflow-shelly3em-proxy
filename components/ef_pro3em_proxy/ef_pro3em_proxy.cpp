@@ -248,11 +248,72 @@ void EfPro3emProxy::route_response_(const RpcOrigin &origin, std::string resp) {
 #endif
       break;
     case RpcTransport::INTERNAL:
-      // Task 4: on_internal_result_.
+#ifdef USE_EF_LAN_RPC
+      this->on_internal_result_(resp);
+#else
+      // Unreachable: internal polls only exist with the LAN server (lan_mode: proxy).
       ESP_LOGD(TAG, "internal RPC result dropped (%u bytes): no consumer", (unsigned) resp.size());
+#endif
       break;
   }
 }
+
+#ifdef USE_EF_LAN_RPC
+// Poll the real meter's Shelly.GetStatus for NotifyStatus, only while a WS client
+// that has identified itself (sent a "src") is connected. Uses the shared forward
+// worker, so at most one poll is in flight and failures back off for 5 s.
+void EfPro3emProxy::notify_tick_() {
+  if (this->lan_mode_ != LanMode::PROXY || !this->rpc_server_started_ || this->ef_id_.empty() ||
+      this->notify_pending_ || this->fwd_task_ == nullptr)
+    return;
+  const uint32_t now = App.get_loop_component_start_time();
+  if (static_cast<int32_t>(now - this->notify_backoff_until_) < 0 || now - this->last_notify_ < this->notify_interval_)
+    return;
+  bool subscribed = false;
+  for (const auto &c : this->ws_clients_) {
+    if (!c.second.empty()) {
+      subscribed = true;
+      break;
+    }
+  }
+  if (!subscribed)
+    return;
+  RpcOrigin origin;
+  origin.transport = RpcTransport::INTERNAL;
+  auto *job = new ForwardJob{"{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"Shelly.GetStatus\"}", "0", this->target_ip_,
+                             std::move(origin)};
+  if (xQueueSend(this->fwd_req_q_, &job, 0) != pdTRUE) {
+    delete job;  // worker busy: state unchanged, retry next tick
+    return;
+  }
+  this->notify_pending_ = true;
+  this->last_notify_ = now;
+}
+
+// Result of the internal Shelly.GetStatus poll (already rewritten real -> EF incl.
+// IP): fan out a NotifyStatus frame to every identified WS client.
+void EfPro3emProxy::on_internal_result_(const std::string &resp) {
+  this->notify_pending_ = false;
+  const uint32_t now = App.get_loop_component_start_time();
+  auto result = extract_raw_value(resp, "result");
+  if (!result.has_value()) {  // error envelope / meter unreachable
+    ESP_LOGD(TAG, "NotifyStatus poll failed; backing off 5 s");
+    this->notify_backoff_until_ = now + 5000;
+    return;
+  }
+  for (const auto &c : this->ws_clients_) {
+    if (c.second.empty())
+      continue;
+    auto frame = build_notify_status(*result, this->ef_id_, c.second);
+    if (!frame.has_value()) {  // no "em:0" in the status
+      ESP_LOGD(TAG, "NotifyStatus: no em:0 in Shelly.GetStatus; backing off 5 s");
+      this->notify_backoff_until_ = now + 5000;
+      return;
+    }
+    this->rpc_server_.ws_send(c.first, std::move(*frame));
+  }
+}
+#endif
 
 // First assigned IP of this node (same lookup WiFi.GetStatus always used), "" if none.
 std::string EfPro3emProxy::own_ip_() const {
@@ -301,6 +362,9 @@ void EfPro3emProxy::loop() {
   this->drain_inbound_();
   // Deliver any forwarded responses that the worker task has finished.
   this->poll_forward_results_();
+#ifdef USE_EF_LAN_RPC
+  this->notify_tick_();
+#endif
 
   if (this->server_ == nullptr || !this->server_->is_running())
     return;

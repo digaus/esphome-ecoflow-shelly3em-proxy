@@ -21,6 +21,7 @@ touched.
 
 ```
  EcoFlow app  ──BLE (Shelly mOS RPC)──▶  ESP32 (this component)  ──HTTP /rpc──▶  real Shelly 3EM
+ EcoFlow (LAN) ──HTTP/WS /rpc──────────▶  ESP32 :80  (opt-in, lan_mode: proxy)
                                            │
                                            ├─ advertises as EcoFlowPro3EM-<MAC>
                                            ├─ answers Shelly.GetDeviceInfo locally (spoofed EFPEM identity)
@@ -98,6 +99,9 @@ select:
 | `ef_fw` | *(captured EFPEM value)* | EFPEM firmware id string. |
 | `ef_ver` | `1.4.4-pro3emefprod0` | EFPEM version string. |
 | `ef_app` | `Pro3EMEF` | EFPEM app string. |
+| `lan_mode` | `direct` | `direct`: no LAN server, identical to earlier versions. `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP, see *LAN RPC interface*. |
+| `rpc_port` | `80` | Port of the Shelly RPC server (`proxy` only). |
+| `notify_interval` | `1s` | How often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). |
 
 The `ef_*` identity fields default to values captured from a genuine
 EcoFlow × Shelly meter; override only if your app build expects different ones.
@@ -107,10 +111,70 @@ EcoFlow × Shelly meter; override only if your app build expects different ones.
 1. Flash the example config to your ESP32. It boots into a WiFi AP
    `EcoFlow-Proxy Setup` with a captive portal — join it once and enter your
    home WiFi (ESPHome stores it in flash).
-2. Open the node's web UI (port 80) or Home Assistant. Wait for mDNS to
+2. Open the node's web UI (port 80; port 8080 if you enabled `lan_mode: proxy`)
+   or Home Assistant. Wait for mDNS to
    discover your meter(s), then pick one in the **Proxy Target** dropdown.
 3. In the EcoFlow app, add a *Shelly Pro3EM* energy meter and let it onboard the
    proxy over Bluetooth. The selection is persisted across reboots.
+
+## LAN RPC interface (opt-in: `lan_mode: proxy`)
+
+With the default `lan_mode: direct` nothing changes: the ESP only speaks BLE
+toward the EcoFlow app, no extra server runs, and the ESPHome web UI stays on
+port 80. `WiFi.GetStatus` reports the ESP's own IP in both modes.
+
+With `lan_mode: proxy` the ESP additionally answers Shelly Gen2 RPC on its own
+LAN IP under the spoofed EcoFlow identity, backed by the real meter (same
+forwarder and id rewrite as over BLE). This is meant for the case that EcoFlow
+talks to the meter over the LAN — whether it does is not verified yet.
+
+Enable it like this (the web UI must leave port 80 first; config validation
+rejects `proxy` while `web_server`, or `captive_portal` / `prometheus` /
+web-server OTA without a `web_server` block, still uses port 80):
+
+```yaml
+web_server:
+  version: 3
+  port: 8080
+
+ef_pro3em_proxy:
+  id: ef_proxy
+  lan_mode: proxy
+  # rpc_port: 80
+  # notify_interval: 1s
+```
+
+Afterwards the web UI is at `http://<esp>:8080/`; any other `GET` on port 80
+(e.g. `http://<esp>/`) answers `302` to the same path on port 8080.
+
+| Endpoint | Behaviour |
+|----------|-----------|
+| `POST /rpc` | Body = JSON-RPC frame (max 4096 bytes). Answer `200` with the full frame `{"id":…,"src":"<ef id>","result":…}` or `…"error":…}`. `400` empty body, `413` body too large, `408` body not received within ~3 s. |
+| `GET /rpc/<Method>?k=v&…` | Query parameters become `params` (JSON literals such as numbers, `true`/`false`/`null`, `{…}`, `[…]`, `"…"` are taken as-is, everything else as string). Answer `200` with only the `result` value; on an RPC error the `error` object with status `500` (the exact status a real Shelly uses is not documented and not yet confirmed on a device). |
+| `GET /shelly` | Device info, same content as the `Shelly.GetDeviceInfo` result. |
+| `ws://<esp>/rpc` | WebSocket, one JSON-RPC frame per text message. Clients send `"src":"<client id>"`; answers carry `"dst":"<client id>"`. After a client has sent at least one frame with `src`, it gets `NotifyStatus` frames (`{"src":"<ef id>","dst":…,"method":"NotifyStatus","params":{"ts":…,"em:0":{…},"emdata:0":{…}}}`) every `notify_interval`. Plain `GET /rpc` without WebSocket upgrade is not supported (same as a real device). Binary frames close the session. |
+
+For all RPC endpoints the ESP answers `503` (`{"code":-114,"message":"proxy busy"}`)
+when its request queue is full and `504` (`"proxy timeout"`) when no answer
+arrived within 6 s. In `proxy` mode the real meter's IP in forwarded answers is
+replaced by the ESP's IP.
+
+**Limitations**
+
+- All port-80 clients (HTTP and WebSocket) are served by a single server task.
+  An HTTP request waits up to 6 s for the forwarded answer, during which other
+  traffic on port 80 stalls. Fine for one EcoFlow client.
+- 6 s is a practical bound, not a guarantee: all forwards (BLE, LAN,
+  `NotifyStatus` polling) share one worker, so under load a caller can get
+  `504` while the meter's answer arrives later (it is then discarded).
+- At most 4 simultaneous LAN connections.
+
+**Security:** in `proxy` mode any client on your LAN can call every RPC of the
+real meter through the ESP (including `Sys.Reboot` or `Shelly.FactoryReset`),
+without authentication. This equals the exposure of the meter itself with auth
+disabled. If that matters, enable authentication on the real meter (the proxy
+does not authenticate, so forwarded calls are then rejected by the meter, over
+BLE as well) or keep `lan_mode: direct`.
 
 ## Repository layout
 

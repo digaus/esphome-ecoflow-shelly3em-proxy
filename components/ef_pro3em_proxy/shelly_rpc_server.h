@@ -1,6 +1,6 @@
 #pragma once
 
-// Shelly Gen2 RPC over HTTP (and, later, WebSocket) on the ESP's own LAN IP.
+// Shelly Gen2 RPC over HTTP and WebSocket on the ESP's own LAN IP.
 //
 // A dedicated ESP-IDF esp_http_server instance: ESPHome's web_server_idf claims
 // every URI on its own httpd (catch-all uri_match_fn), so a WebSocket handler
@@ -52,6 +52,7 @@ class ShellyRpcServer {
   static esp_err_t post_rpc_(httpd_req_t *req);        // POST /rpc
   static esp_err_t get_rpc_method_(httpd_req_t *req);  // GET  /rpc/*
   static esp_err_t get_shelly_(httpd_req_t *req);      // GET  /shelly
+  static esp_err_t ws_rpc_(httpd_req_t *req);          // GET  /rpc (WebSocket)
   static esp_err_t redirect_(httpd_req_t *req);        // GET  /*
   static void close_fn_(httpd_handle_t hd, int fd);
   static void ws_send_work_(void *arg);
