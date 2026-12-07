@@ -49,6 +49,8 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 
+#include "rpc_types.h"
+
 namespace esphome::ef_pro3em_proxy {
 
 // Shelly mOS BLE-RPC GATT UUIDs (same as the sketch / real Shelly firmware).
@@ -72,6 +74,16 @@ class EfPro3emProxy : public Component {
   float get_setup_priority() const override;
 
   void set_rescan_interval(uint32_t ms) { this->rescan_interval_ = ms; }
+
+  // LAN Shelly-RPC options (wired from Python in the LAN server task).
+  void set_lan_mode(LanMode m) { this->lan_mode_ = m; }
+  void set_notify_interval(uint32_t ms) { this->notify_interval_ = ms; }
+  void set_rpc_port(uint16_t p) { this->rpc_port_ = p; }
+  void set_web_port(uint16_t p) { this->web_port_ = p; }  // 0 = no web_server
+
+  // Inbound queue (item type: InboundMsg *) for transports that run outside the
+  // main loop (e.g. an httpd task). Consumed by drain_inbound_() on the loop.
+  QueueHandle_t inbound_queue() const { return this->inbound_q_; }
 
   // EFPEM identity fields reported in GetDeviceInfo (captured from a real EFPEM).
   void set_ef_model(const std::string &v) { this->ef_model_ = v; }
@@ -103,7 +115,15 @@ class EfPro3emProxy : public Component {
   void on_txc_write_(std::span<const uint8_t> data);
   void on_data_write_(std::span<const uint8_t> data);
   void on_data_read_();
-  void handle_request_(const std::string &req_json);
+  // Transport-agnostic RPC dispatcher (main loop only). Answers locally or
+  // forwards; every response goes back to `origin` via route_response_().
+  void dispatch_(const std::string &req_json, RpcOrigin origin);
+  // Send a finished response frame back over the transport it came from.
+  void route_response_(const RpcOrigin &origin, std::string resp);
+  // Drain InboundMsg items posted by non-main-loop transports.
+  void drain_inbound_();
+  // First assigned IP of this node, "" if none.
+  std::string own_ip_() const;
   // Load a finished RPC response into tx_buf_ and notify rx_ctl with its length
   // (the central then reads ch_data_ in chunks). Called on the main loop for both
   // the synchronous local answers and the async forwarded ones.
@@ -178,6 +198,14 @@ class EfPro3emProxy : public Component {
   QueueHandle_t fwd_req_q_{nullptr};
   QueueHandle_t fwd_resp_q_{nullptr};
   TaskHandle_t fwd_task_{nullptr};
+
+  // Transport routing / LAN RPC config
+  LanMode lan_mode_{LanMode::DIRECT};
+  uint32_t notify_interval_{1000};
+  uint16_t rpc_port_{80};
+  uint16_t web_port_{0};
+  QueueHandle_t inbound_q_{nullptr};
+  std::map<int, std::string> ws_clients_;  // fd -> client src ("" until known)
 
   // WiFi stub state
   std::string fake_ssid_;

@@ -1,0 +1,42 @@
+#pragma once
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <memory>
+#include <string>
+
+namespace esphome::ef_pro3em_proxy {
+
+enum class RpcTransport : uint8_t { BLE, HTTP_POST, HTTP_GET, WS, INTERNAL };
+enum class LanMode : uint8_t { PROXY, DIRECT };
+
+// Reply slot shared by an httpd handler (waits) and the main loop (produces).
+// shared_ptr keeps it alive if the handler times out before the answer arrives.
+struct HttpReply {
+  QueueHandle_t q{nullptr};  // length 1, item type: std::string*
+  HttpReply() { this->q = xQueueCreate(1, sizeof(std::string *)); }
+  ~HttpReply() {
+    if (this->q == nullptr) return;
+    std::string *s = nullptr;
+    while (xQueueReceive(this->q, &s, 0) == pdTRUE) delete s;
+    vQueueDelete(this->q);
+  }
+  HttpReply(const HttpReply &) = delete;
+  HttpReply &operator=(const HttpReply &) = delete;
+};
+
+struct RpcOrigin {
+  RpcTransport transport{RpcTransport::BLE};
+  std::shared_ptr<HttpReply> http;  // HTTP_POST / HTTP_GET
+  int ws_fd{-1};                    // WS
+  std::string ws_src;               // WS: client "src" to echo as "dst"
+};
+
+enum class InboundKind : uint8_t { RPC, WS_OPEN, WS_CLOSE };
+// Posted by the httpd task, consumed on the main loop. Heap-allocated, passed by pointer.
+struct InboundMsg {
+  InboundKind kind{InboundKind::RPC};
+  std::string frame;
+  RpcOrigin origin;
+};
+
+}  // namespace esphome::ef_pro3em_proxy

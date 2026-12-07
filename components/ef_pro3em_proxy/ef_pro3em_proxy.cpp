@@ -56,10 +56,12 @@ struct ForwardJob {
   std::string req;     // raw RPC request frame to POST to /rpc
   std::string id_tok;  // JSON "id" token, to build an error envelope if needed
   std::string ip;      // snapshot of target_ip_ at enqueue time
+  RpcOrigin origin;    // where the answer must go (passed through unchanged)
 };
 struct ForwardResult {
   std::string resp;    // raw forwarded response body ("" on failure)
   std::string id_tok;  // echoed back so the main loop can build the error envelope
+  RpcOrigin origin;    // copied from the job
 };
 // Flash-persisted target selection. Fixed-size POD so it fits ESPHome preferences.
 // 64 bytes comfortably holds any Shelly mDNS instance label (~25-40 chars).
@@ -87,6 +89,11 @@ void EfPro3emProxy::setup() {
     ESP_LOGI(TAG, "Local BLE MTU preference set to 500");
 
   this->start_forward_worker_();
+
+  // Inbound queue for transports served outside the main loop (httpd task).
+  this->inbound_q_ = xQueueCreate(8, sizeof(InboundMsg *));
+  if (this->inbound_q_ == nullptr)
+    ESP_LOGE(TAG, "inbound RPC queue alloc failed; LAN RPC requests will be rejected");
 
   // Restore the persisted target selection so a reboot keeps the same meter (and
   // thus the same EcoFlow identity the user onboarded) instead of auto-picking
@@ -141,6 +148,7 @@ void EfPro3emProxy::forward_task_(void *arg) {
       continue;
     auto *res = new ForwardResult();
     res->id_tok = job->id_tok;
+    res->origin = std::move(job->origin);
     res->resp = self->forward_http_(job->req, job->ip);
     delete job;
     if (xQueueSend(self->fwd_resp_q_, &res, portMAX_DELAY) != pdTRUE)
@@ -148,8 +156,8 @@ void EfPro3emProxy::forward_task_(void *arg) {
   }
 }
 
-// Main-loop side: drain finished forwards, rewrite real->ef identity, and deliver
-// over BLE. All BLE operations thus stay on the main loop.
+// Main-loop side: drain finished forwards, rewrite real->ef identity, and route
+// each answer back to its origin. All BLE operations thus stay on the main loop.
 void EfPro3emProxy::poll_forward_results_() {
   if (this->fwd_resp_q_ == nullptr)
     return;
@@ -157,6 +165,7 @@ void EfPro3emProxy::poll_forward_results_() {
   while (xQueueReceive(this->fwd_resp_q_, &res, 0) == pdTRUE && res != nullptr) {
     std::string resp = std::move(res->resp);
     std::string id_tok = std::move(res->id_tok);
+    RpcOrigin origin = std::move(res->origin);
     delete res;
     if (resp.empty()) {
       resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
@@ -164,8 +173,89 @@ void EfPro3emProxy::poll_forward_results_() {
       this->rewrite_real_to_ef_(resp);
     }
     ESP_LOGD(TAG, "  <- forwarded response ready (%u bytes)", (unsigned) resp.size());
-    this->deliver_response_(resp);
+    this->route_response_(origin, std::move(resp));
   }
+}
+
+// Main-loop side of the inbound queue: messages from transports that run in other
+// tasks (httpd). Bounded per loop() call so a flood cannot starve BLE.
+void EfPro3emProxy::drain_inbound_() {
+  if (this->inbound_q_ == nullptr)
+    return;
+  InboundMsg *msg = nullptr;
+  for (int n = 0; n < 8 && xQueueReceive(this->inbound_q_, &msg, 0) == pdTRUE; n++) {
+    if (msg == nullptr)
+      continue;
+    const int fd = msg->origin.ws_fd;
+    switch (msg->kind) {
+      case InboundKind::WS_OPEN:
+        this->ws_clients_[fd] = "";
+        ESP_LOGD(TAG, "WS client fd=%d added (%u active)", fd, (unsigned) this->ws_clients_.size());
+        break;
+      case InboundKind::WS_CLOSE:
+        if (this->ws_clients_.erase(fd) > 0)
+          ESP_LOGD(TAG, "WS client fd=%d removed (%u active)", fd, (unsigned) this->ws_clients_.size());
+        break;
+      case InboundKind::RPC:
+        if (msg->origin.transport == RpcTransport::WS) {
+          // Escape-aware: content stays JSON-escaped and is re-embedded verbatim
+          // as "dst" (inject_dst / NotifyStatus), so no double escaping.
+          std::string src = extract_str_raw(msg->frame, "src");
+          if (!src.empty())
+            this->ws_clients_[fd] = std::move(src);
+          auto it = this->ws_clients_.find(fd);
+          msg->origin.ws_src = (it != this->ws_clients_.end()) ? it->second : std::string();
+        }
+        this->dispatch_(msg->frame, std::move(msg->origin));
+        break;
+    }
+    delete msg;
+  }
+}
+
+// Send a finished response back over the transport the request came in on.
+void EfPro3emProxy::route_response_(const RpcOrigin &origin, std::string resp) {
+  switch (origin.transport) {
+    case RpcTransport::BLE:
+      if (this->ch_rxc_ != nullptr) {
+        this->deliver_response_(resp);
+      } else {
+        ESP_LOGW(TAG, "BLE response dropped: RPC service not created yet");
+      }
+      break;
+    case RpcTransport::HTTP_POST:
+    case RpcTransport::HTTP_GET: {
+      // The waiting httpd handler owns the other end; if it already timed out the
+      // shared_ptr keeps the slot alive and ~HttpReply frees the string.
+      auto *p = new std::string(std::move(resp));
+      if (!origin.http || xQueueSend(origin.http->q, &p, 0) != pdTRUE)
+        delete p;
+      break;
+    }
+    case RpcTransport::WS: {
+      std::string out = inject_dst(resp, origin.ws_src);
+      // Task 3: ws send (LAN server not implemented yet).
+      ESP_LOGW(TAG, "WS response for fd=%d dropped (%u bytes): no WS transport", origin.ws_fd,
+               (unsigned) out.size());
+      break;
+    }
+    case RpcTransport::INTERNAL:
+      // Task 4: on_internal_result_.
+      ESP_LOGD(TAG, "internal RPC result dropped (%u bytes): no consumer", (unsigned) resp.size());
+      break;
+  }
+}
+
+// First assigned IP of this node (same lookup WiFi.GetStatus always used), "" if none.
+std::string EfPro3emProxy::own_ip_() const {
+  for (auto &a : esphome::network::get_ip_addresses()) {
+    if (a.is_set()) {
+      char ipbuf[esphome::network::IP_ADDRESS_BUFFER_SIZE];
+      a.str_to(ipbuf);
+      return ipbuf;
+    }
+  }
+  return "";
 }
 
 void EfPro3emProxy::dump_config() {
@@ -176,6 +266,11 @@ void EfPro3emProxy::dump_config() {
 }
 
 void EfPro3emProxy::loop() {
+  // Transport-independent work first: LAN RPC must not depend on the BLE gate.
+  this->drain_inbound_();
+  // Deliver any forwarded responses that the worker task has finished.
+  this->poll_forward_results_();
+
   if (this->server_ == nullptr || !this->server_->is_running())
     return;
 
@@ -204,9 +299,6 @@ void EfPro3emProxy::loop() {
     this->service_created_ = true;
     return;  // let the stack create the characteristics before anything else
   }
-
-  // Deliver any forwarded responses that the worker task has finished.
-  this->poll_forward_results_();
 
   // Periodic mDNS discovery. The first scan right after boot usually returns
   // nothing (network / mDNS responder not ready yet), so poll quickly until the
@@ -241,7 +333,7 @@ void EfPro3emProxy::on_data_write_(std::span<const uint8_t> data) {
     std::string frame = this->req_buf_.substr(0, this->req_expected_);
     this->req_buf_.erase(0, this->req_expected_);
     this->req_expected_ = 0;
-    this->handle_request_(frame);
+    this->dispatch_(frame, RpcOrigin{});  // default origin = BLE
   }
 }
 
@@ -270,9 +362,16 @@ void EfPro3emProxy::rewrite_real_to_ef_(std::string &s) {
     replace_all(s, this->real_mac_upper_, this->ef_mac_);
   if (!this->real_mac_lower_.empty())
     replace_all(s, this->real_mac_lower_, to_lower(this->ef_mac_));
+  // Proxy mode: LAN clients talk to us, so the real meter's IP must not leak.
+  // Quoted match so 192.168.1.5 never hits 192.168.1.50.
+  if (this->lan_mode_ == LanMode::PROXY && !this->target_ip_.empty()) {
+    std::string own = this->own_ip_();
+    if (!own.empty())
+      replace_all(s, "\"" + this->target_ip_ + "\"", "\"" + own + "\"");
+  }
 }
 
-void EfPro3emProxy::handle_request_(const std::string &req_json) {
+void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
   std::string method = extract_method(req_json);
   std::string id_tok = extract_id_token(req_json);
   ESP_LOGD(TAG, "RPC request method=%s", method.c_str());
@@ -297,15 +396,9 @@ void EfPro3emProxy::handle_request_(const std::string &req_json) {
     ESP_LOGD(TAG, "  -> WiFi.SetConfig STUBBED (real meter untouched)");
 
   } else if (method == "WiFi.GetStatus") {
-    std::string ip = "0.0.0.0";
-    for (auto &a : esphome::network::get_ip_addresses()) {
-      if (a.is_set()) {
-        char ipbuf[esphome::network::IP_ADDRESS_BUFFER_SIZE];
-        a.str_to(ipbuf);
-        ip = ipbuf;
-        break;
-      }
-    }
+    std::string ip = this->own_ip_();
+    if (ip.empty())
+      ip = "0.0.0.0";
     std::string ssid_field = this->fake_ssid_.empty() ? "null" : (std::string("\"") + this->fake_ssid_ + "\"");
     std::string result = std::string("{\"sta_ip\":\"") + ip + "\",\"status\":\"got ip\",\"ssid\":" + ssid_field +
                          ",\"channel\":11,\"rssi\":-50,\"bssid\":\"00:00:00:00:00:00\",\"sta_ip6\":null}";
@@ -316,17 +409,20 @@ void EfPro3emProxy::handle_request_(const std::string &req_json) {
     // Forward to the real meter OFF the main loop: enqueue a job and return now.
     // poll_forward_results_() rewrites + delivers the response later. This keeps
     // the seconds-long blocking HTTP call out of the BLE/main-loop context.
-    if (this->fwd_req_q_ != nullptr) {
-      auto *job = new ForwardJob{req_json, id_tok, this->target_ip_};
+    // Gate on the task, not just the queue: if xTaskCreate failed the queues
+    // exist but nothing would ever consume the job.
+    if (this->fwd_task_ != nullptr) {
+      auto *job = new ForwardJob{req_json, id_tok, this->target_ip_, std::move(origin)};
       if (xQueueSend(this->fwd_req_q_, &job, 0) == pdTRUE) {
         ESP_LOGD(TAG, "  -> forwarding to %s (async)", this->target_ip_.c_str());
         return;  // response delivered later from poll_forward_results_()
       }
+      origin = std::move(job->origin);  // take it back for the error answer
       delete job;
       ESP_LOGW(TAG, "  forward queue full; rejecting request");
       resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy busy\"}}";
     } else {
-      // Worker never came up (queue/task alloc failed) -> inline fallback.
+      // Worker never came up (queue alloc or task create failed) -> inline fallback.
       resp = this->forward_http_(req_json, this->target_ip_);
       if (resp.empty()) {
         resp = std::string("{\"id\":") + id_tok +
@@ -339,7 +435,7 @@ void EfPro3emProxy::handle_request_(const std::string &req_json) {
   }
 
   ESP_LOGV(TAG, "  resp: %s", resp.c_str());
-  this->deliver_response_(resp);
+  this->route_response_(origin, std::move(resp));
 }
 
 // Load a response into tx_buf_ and notify rx_ctl with its length. Main loop only.
