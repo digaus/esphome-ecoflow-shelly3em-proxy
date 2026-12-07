@@ -458,11 +458,13 @@ void EfPro3emProxy::loop() {
   // Periodic mDNS discovery. The first scan right after boot usually returns
   // nothing (network / mDNS responder not ready yet), so poll quickly until the
   // first meter shows up, then settle to the configured rescan interval.
+  // The query is asynchronous: start it here, collect the results on a later loop.
+  this->mdns_poll_scan_();
   uint32_t now = App.get_loop_component_start_time();
   uint32_t interval = this->meters_.empty() ? STARTUP_SCAN_INTERVAL_MS : this->rescan_interval_;
-  if (this->last_scan_ == 0 || (now - this->last_scan_) >= interval) {
+  if ((this->scan_now_ || (now - this->last_scan_) >= interval) && this->mdns_start_scan_()) {
+    this->scan_now_ = false;  // consumed only when a query really started
     this->last_scan_ = now;
-    this->mdns_scan_();
   }
 }
 
@@ -818,14 +820,35 @@ std::string EfPro3emProxy::forward_http_(const std::string &req_json, const std:
 // ===========================================================================
 // mDNS discovery
 // ===========================================================================
-void EfPro3emProxy::mdns_scan_() {
-  mdns_result_t *results = nullptr;
-  esp_err_t err = mdns_query_ptr("_shelly", "_tcp", 2000, 20, &results);
-  if (err != ESP_OK) {
-    ESP_LOGW(TAG, "mdns_query_ptr failed: %d", err);
-    return;
+// Asynchronous PTR query: the 2 s listen window runs inside the mDNS task, the
+// main loop only polls for completion (a blocking mdns_query_ptr stalled BLE).
+bool EfPro3emProxy::mdns_start_scan_() {
+  if (this->mdns_search_ != nullptr)
+    return false;  // previous query still running -> retry next loop
+  this->mdns_search_ = mdns_query_async_new(nullptr, "_shelly", "_tcp", MDNS_TYPE_PTR, 2000, 20, nullptr);
+  if (this->mdns_search_ == nullptr) {
+    ESP_LOGD(TAG, "mdns_query_async_new failed; retrying");
+    return false;
   }
+  return true;
+}
 
+void EfPro3emProxy::mdns_poll_scan_() {
+  if (this->mdns_search_ == nullptr)
+    return;
+  mdns_result_t *results = nullptr;
+  if (!mdns_query_async_get_results(this->mdns_search_, 0, &results, nullptr))
+    return;  // still running
+  // Delete the finished search first; the results stay owned by us.
+  mdns_query_async_delete(this->mdns_search_);
+  this->mdns_search_ = nullptr;
+  this->process_mdns_results_(results);
+  if (results != nullptr)
+    mdns_query_results_free(results);
+}
+
+// results may be nullptr (nothing found): then only the select/auto-select part runs.
+void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
   size_t before = this->meters_.size();
   for (mdns_result_t *r = results; r != nullptr; r = r->next) {
     if (r->instance_name == nullptr)
@@ -880,7 +903,6 @@ void EfPro3emProxy::mdns_scan_() {
       ESP_LOGI(TAG, "Discovered 3EM meter: %s @ %s (app=%s)", instance.c_str(), ip.c_str(),
                app.empty() ? "?" : app.c_str());
   }
-  mdns_query_results_free(results);
 
 #ifdef USE_SELECT
   // Publish options to the select FIRST, so the following publish_state() uses
@@ -931,7 +953,7 @@ void EfPro3emProxy::publish_select_options_() {
 #endif
 
 void EfPro3emProxy::rescan() {
-  this->last_scan_ = 0;  // force a scan on the next loop
+  this->scan_now_ = true;  // force a scan on the next loop
 }
 
 #ifdef USE_SELECT

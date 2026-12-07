@@ -51,6 +51,9 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 
+// ESP-IDF mdns (async PTR query types; the component depends on `mdns`).
+#include <mdns.h>
+
 #include "rpc_types.h"
 #include "shelly_rpc_server.h"  // empty unless USE_EF_LAN_RPC (lan_mode: proxy)
 
@@ -156,7 +159,9 @@ class EfPro3emProxy : public Component {
   void rewrite_real_to_ef_(std::string &s, const std::string &real_ip);
 
   // ---- mDNS ----
-  void mdns_scan_();
+  bool mdns_start_scan_();                                 // start an async PTR query (non-blocking); false if not started
+  void mdns_poll_scan_();                                  // collect results when finished (timeout 0)
+  void process_mdns_results_(mdns_result_t *results);      // filter/store meters, publish options, auto-select
   // Persist the chosen target instance to flash so a reboot keeps the same meter
   // (and therefore the same EcoFlow identity the user onboarded).
   void save_target_pref_(const std::string &instance);
@@ -252,6 +257,8 @@ class EfPro3emProxy : public Component {
   std::map<std::string, DiscoveredMeter> meters_;  // keyed by instance label
   uint32_t rescan_interval_{30000};
   uint32_t last_scan_{0};
+  mdns_search_once_t *mdns_search_{nullptr};  // in-flight async query, nullptr if none
+  bool scan_now_{true};                       // start a scan on the next loop (boot / rescan())
 
   // Persisted target selection (survives reboot). saved_target_ is the instance
   // label last chosen; on boot we wait for it to be rediscovered and reselect it
