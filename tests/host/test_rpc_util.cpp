@@ -111,6 +111,31 @@ int main() {
            std::string(R"({"src":"e","dst":"c","method":"NotifyStatus","params":{"ts":0,"em:0":{"id":0}}})"));
   CHECK(!build_notify_status(R"({"sys":{"unixtime":1}})", "e", "c").has_value());
 
+  // --- neutralize_available_updates ---
+  {
+    std::string s = R"({"sys":{"mac":"X","available_updates":{"stable":{"version":"1.5.0"},"beta":{"version":"1.6.0-b1"}},"uptime":5}})";
+    neutralize_available_updates(s);
+    CHECK_EQ(s, std::string(R"({"sys":{"mac":"X","available_updates":{},"uptime":5}})"));
+    s = R"({"a":1})";
+    neutralize_available_updates(s);
+    CHECK_EQ(s, std::string(R"({"a":1})"));
+    s = R"({"available_updates" : {}})";
+    neutralize_available_updates(s);
+    CHECK_EQ(s, std::string(R"({"available_updates" : {}})"));
+    s = R"({"x":{"available_updates":{"s":1}},"y":{"available_updates":{"t":{"u":2}}}})";
+    neutralize_available_updates(s);
+    CHECK_EQ(s, std::string(R"({"x":{"available_updates":{}},"y":{"available_updates":{}}})"));
+    s = R"({"note":"available_updates","available_updates":null})";
+    neutralize_available_updates(s);
+    CHECK_EQ(s, std::string(R"({"note":"available_updates","available_updates":null})"));
+    s = R"({"available_updates":{"s":"}"}})";
+    neutralize_available_updates(s);
+    CHECK_EQ(s, std::string(R"({"available_updates":{}})"));
+    s = R"({"available_updates":{"s":1)";  // malformed: left untouched
+    neutralize_available_updates(s);
+    CHECK_EQ(s, std::string(R"({"available_updates":{"s":1)"));
+  }
+
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

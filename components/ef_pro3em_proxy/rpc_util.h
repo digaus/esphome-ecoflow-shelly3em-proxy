@@ -54,4 +54,8 @@ std::string http_get_body(const std::string &envelope, int error_status, int *st
 std::optional<std::string> build_notify_status(const std::string &getstatus_result, const std::string &src_id,
                                                const std::string &dst_raw);
 
+// Replace every object value of "available_updates" with {} in place, so the
+// real meter's own firmware offers never reach the EcoFlow side.
+void neutralize_available_updates(std::string &json);
+
 }  // namespace esphome::ef_pro3em_proxy

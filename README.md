@@ -96,15 +96,24 @@ select:
 |--------|---------|-------------|
 | `rescan_interval` | `30s` | How often to re-run the mDNS meter scan. |
 | `ef_model` | `EFPEM-003CEBEU120` | EFPEM model string reported in `Shelly.GetDeviceInfo`. |
-| `ef_fw` | *(captured EFPEM value)* | EFPEM firmware id string. |
-| `ef_ver` | `1.4.4-pro3emefprod0` | EFPEM version string. |
+| `ef_fw` | `20261113-111618/2.2.1-gffa2ea1` | EFPEM firmware id string. |
+| `ef_ver` | `2.2.1` | EFPEM version string. |
 | `ef_app` | `Pro3EMEF` | EFPEM app string. |
 | `lan_mode` | `direct` | `direct`: no LAN server, identical to earlier versions. `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP, see *LAN RPC interface*. |
 | `rpc_port` | `80` | Port of the Shelly RPC server (`proxy` only). |
 | `notify_interval` | `1s` | How often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). |
 
-The `ef_*` identity fields default to values captured from a genuine
-EcoFlow × Shelly meter; override only if your app build expects different ones.
+`ef_model` and `ef_app` default to values captured from a genuine EcoFlow ×
+Shelly meter (2025); `ef_fw` and `ef_ver` default to the current Pro3EMEF stable
+firmware from the Shelly update server (2.2.1, 2026-11-13). Override only if your
+app build expects different ones. The previous capture values were
+`ef_fw: 20250314-130719/1.4.4-pro3emefprod0-gaa89aeb` and
+`ef_ver: 1.4.4-pro3emefprod0`.
+
+**Firmware updates:** `Shelly.CheckForUpdate` is answered by the proxy with
+"no update", `Shelly.Update` is rejected (error `-109`), and `available_updates`
+in responses from the real meter is blanked. Update the real meter's firmware
+directly on the meter (its own web UI or the Shelly app).
 
 ### First-time setup
 

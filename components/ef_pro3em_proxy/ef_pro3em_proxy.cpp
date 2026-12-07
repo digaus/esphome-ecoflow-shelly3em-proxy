@@ -451,6 +451,8 @@ std::string EfPro3emProxy::local_envelope_(const std::string &id_tok, const std:
 }
 
 void EfPro3emProxy::rewrite_real_to_ef_(std::string &s, const std::string &real_ip) {
+  // The real meter's own firmware offers must never reach the EcoFlow side.
+  neutralize_available_updates(s);
   if (!this->real_id_.empty())
     replace_all(s, this->real_id_, this->ef_id_);
   if (!this->real_mac_upper_.empty())
@@ -469,6 +471,7 @@ void EfPro3emProxy::rewrite_real_to_ef_(std::string &s, const std::string &real_
 void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
   std::string method = extract_method(req_json);
   std::string id_tok = extract_id_token(req_json);
+  std::string method_lc = to_lower(method);
   ESP_LOGD(TAG, "RPC request method=%s", method.c_str());
   ESP_LOGV(TAG, "  raw: %s", req_json.c_str());
 
@@ -482,6 +485,15 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
   } else if (method == "Shelly.GetDeviceInfo") {
     resp = this->local_envelope_(id_tok, this->ef_dev_info_);
     ESP_LOGD(TAG, "  -> answered locally (spoofed EcoFlow identity)");
+
+  } else if (method_lc == "shelly.checkforupdate") {
+    resp = this->local_envelope_(id_tok, "{}");
+    ESP_LOGD(TAG, "  -> Shelly.CheckForUpdate answered locally (no update)");
+
+  } else if (method_lc == "shelly.update") {
+    resp = std::string("{\"id\":") + id_tok + ",\"src\":\"" + this->ef_id_ +
+           "\",\"error\":{\"code\":-109,\"message\":\"firmware update not supported via EcoFlow proxy\"}}";
+    ESP_LOGW(TAG, "  -> Shelly.Update BLOCKED (real meter untouched)");
 
   } else if (method == "WiFi.SetConfig") {
     std::string ssid = extract_str(req_json, "ssid");

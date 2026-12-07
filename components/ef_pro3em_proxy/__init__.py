@@ -46,7 +46,7 @@ def _consume_proxy_sockets(config):
     return config
 
 
-# Defaults are the identity fields captured from a real EcoFlow x Shelly meter.
+# ef_model / ef_app: captured from a real EcoFlow x Shelly meter (2025). ef_fw / ef_ver: current Pro3EMEF stable from updates.shelly.cloud (2.2.1, 2026-11-13); previous capture 20250314-130719/1.4.4-pro3emefprod0-gaa89aeb / 1.4.4-pro3emefprod0.
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
@@ -57,9 +57,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_EF_MODEL, default="EFPEM-003CEBEU120"): cv.string,
             cv.Optional(
                 CONF_EF_FW,
-                default="20250314-130719/1.4.4-pro3emefprod0-gaa89aeb",
+                default="20261113-111618/2.2.1-gffa2ea1",
             ): cv.string,
-            cv.Optional(CONF_EF_VER, default="1.4.4-pro3emefprod0"): cv.string,
+            cv.Optional(CONF_EF_VER, default="2.2.1"): cv.string,
             cv.Optional(CONF_EF_APP, default="Pro3EMEF"): cv.string,
             cv.Optional(CONF_LAN_MODE, default="direct"): cv.enum(
                 LAN_MODES, lower=True

@@ -12,9 +12,11 @@
 //     MAC: it appears as EcoFlowPro3EM-<MAC>, id ecoflowpro3em-<maclower>.
 //   - Shelly.GetDeviceInfo is answered locally with a spoofed EFPEM identity.
 //   - WiFi.SetConfig / WiFi.GetStatus are stubbed LOCALLY so the real meter's
-//     network config is never touched (it stays on LAN). Everything else
-//     (incl. MQTT.SetConfig) is forwarded to the real meter and the response is
-//     rewritten real-id -> ef-id.
+//     network config is never touched (it stays on LAN). Shelly.CheckForUpdate
+//     is answered locally with "no update" and Shelly.Update is rejected, so the
+//     real meter's firmware is never touched either. Everything else (incl.
+//     MQTT.SetConfig) is forwarded to the real meter and the response is
+//     rewritten real-id -> ef-id, with "available_updates" blanked to {}.
 //
 // New vs. the sketch:
 //   - The target meter is discovered via mDNS (_shelly._tcp, filtered to the

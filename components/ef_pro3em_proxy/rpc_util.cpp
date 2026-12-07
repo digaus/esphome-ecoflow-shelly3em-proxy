@@ -292,4 +292,23 @@ std::optional<std::string> build_notify_status(const std::string &getstatus_resu
          "\",\"method\":\"NotifyStatus\",\"params\":" + params + "}";
 }
 
+// Literal key match (Shelly firmware never emits escaped ASCII keys).
+void neutralize_available_updates(std::string &json) {
+  const std::string k = "\"available_updates\"";
+  size_t p = 0;
+  while ((p = json.find(k, p)) != NPOS) {
+    size_t c = skip_ws(json, p + k.size());
+    if (c < json.size() && json[c] == ':') {
+      size_t v = skip_ws(json, c + 1);
+      size_t e = value_end(json, v);
+      if (e != NPOS && json[v] == '{') {
+        json.replace(v, e - v, "{}");
+        p = v + 2;
+        continue;
+      }
+    }
+    p += k.size();
+  }
+}
+
 }  // namespace esphome::ef_pro3em_proxy
