@@ -23,6 +23,8 @@ CONF_EF_APP = "ef_app"
 CONF_LAN_MODE = "lan_mode"
 CONF_RPC_PORT = "rpc_port"
 CONF_NOTIFY_INTERVAL = "notify_interval"
+CONF_BLE_MODE = "ble_mode"
+CONF_BLE_TIMEOUT = "ble_timeout"
 
 ef_pro3em_proxy_ns = cg.esphome_ns.namespace("ef_pro3em_proxy")
 EfPro3emProxy = ef_pro3em_proxy_ns.class_("EfPro3emProxy", cg.Component)
@@ -31,6 +33,19 @@ EfPro3emProxy = ef_pro3em_proxy_ns.class_("EfPro3emProxy", cg.Component)
 # direct: no LAN server -- identical to the pre-LAN firmware (default).
 LanMode = ef_pro3em_proxy_ns.enum("LanMode", is_class=True)
 LAN_MODES = {"proxy": LanMode.PROXY, "direct": LanMode.DIRECT}
+
+# on_demand: BLE stack off after boot, on via the ef_pro3em_proxy switch, off again
+# after ble_timeout without a connected client. always: BLE on (pre-B1b behaviour).
+BleMode = ef_pro3em_proxy_ns.enum("BleMode", is_class=True)
+BLE_MODES = {"always": BleMode.ALWAYS, "on_demand": BleMode.ON_DEMAND}
+
+
+def _ble_timeout(value):
+    value = cv.positive_time_period_milliseconds(value)
+    ms = value.total_milliseconds
+    if ms != 0 and not 10_000 <= ms <= 86_400_000:
+        raise cv.Invalid("ble_timeout must be 0s (never) or between 10s and 24h")
+    return value
 
 
 def _consume_proxy_sockets(config):
@@ -68,6 +83,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(
                 CONF_NOTIFY_INTERVAL, default="1s"
             ): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_BLE_MODE, default="on_demand"): cv.enum(
+                BLE_MODES, lower=True
+            ),
+            cv.Optional(CONF_BLE_TIMEOUT, default="10min"): _ble_timeout,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _consume_proxy_sockets,
@@ -76,9 +95,23 @@ CONFIG_SCHEMA = cv.All(
 
 
 def _final_validate(config):
+    full = fv.full_config.get()
+    n_switches = sum(
+        1 for sw in (full.get("switch") or []) if sw.get("platform") == "ef_pro3em_proxy"
+    )
+    if n_switches > 1:
+        raise cv.Invalid(
+            "Only one 'switch: - platform: ef_pro3em_proxy' is supported "
+            "(the proxy publishes the BLE state to one switch)."
+        )
+    if config[CONF_BLE_MODE] == "on_demand" and n_switches == 0:
+        raise cv.Invalid(
+            "ef_pro3em_proxy ble_mode 'on_demand' (the default) keeps BLE off after boot. "
+            "Add 'switch: - platform: ef_pro3em_proxy' to switch it on for onboarding, "
+            "or set 'ble_mode: always'."
+        )
     if config[CONF_LAN_MODE] != "proxy":
         return config
-    full = fv.full_config.get()
     web = full.get("web_server")
     if web is not None and web.get(CONF_PORT, 80) == config[CONF_RPC_PORT]:
         raise cv.Invalid(
@@ -119,6 +152,8 @@ async def to_code(config):
     cg.add(var.set_lan_mode(config[CONF_LAN_MODE]))
     cg.add(var.set_rpc_port(config[CONF_RPC_PORT]))
     cg.add(var.set_notify_interval(config[CONF_NOTIFY_INTERVAL]))
+    cg.add(var.set_ble_mode(config[CONF_BLE_MODE]))
+    cg.add(var.set_ble_timeout(config[CONF_BLE_TIMEOUT]))
     web = CORE.config.get("web_server")
     cg.add(var.set_web_port(web.get(CONF_PORT, 80) if web is not None else 0))
     if config[CONF_LAN_MODE] == "proxy":

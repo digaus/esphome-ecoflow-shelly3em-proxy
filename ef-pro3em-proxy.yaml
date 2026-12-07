@@ -51,11 +51,22 @@ ef_pro3em_proxy:
   # web UI first:  web_server: { port: 8080 }
   # lan_mode: proxy
   # notify_interval: 1s
+  # BLE runs only when switched on (EcoFlow uses it for onboarding) and turns
+  # itself off after ble_timeout without a connected client. Set
+  # `ble_mode: always` for the old behaviour (BLE always on).
+  # ble_mode: on_demand
+  # ble_timeout: 10min             # 0s = never
 
 select:
   - platform: ef_pro3em_proxy
     ef_pro3em_proxy_id: ef_proxy
     name: "Proxy Target"
+
+# Turn BLE on before onboarding in the EcoFlow app (off after boot).
+switch:
+  - platform: ef_pro3em_proxy
+    ef_pro3em_proxy_id: ef_proxy
+    name: "BLE"
 
 # Status split into separate fields (one combined line gets too wide).
 text_sensor:
