@@ -28,11 +28,6 @@
 #include <lwip/netdb.h>
 #include <lwip/inet.h>
 
-// ESP-IDF BLE GATT common API for the local-MTU preference (the proven NimBLE
-// sketch set NimBLEDevice::setMTU(500); ESPHome never raises the server MTU, so
-// it stays at the Bluedroid default of 23 unless we ask for more here).
-#include <esp_gatt_common_api.h>
-
 namespace esphome::ef_pro3em_proxy {
 
 using esp32_ble_server::BLECharacteristic;
@@ -96,14 +91,14 @@ void EfPro3emProxy::setup() {
   ESP_LOGCONFIG(TAG, "Setting up EcoFlow Pro3EM proxy...");
   this->server_ = esp32_ble_server::global_ble_server;
 
-  // Match the proven sketch (NimBLEDevice::setMTU(500)): raise the preferred
-  // local MTU so iOS/the EcoFlow app negotiate a large ATT_MTU instead of the
-  // Bluedroid default 23. Runs AFTER_BLUETOOTH, so the stack is already up.
-  esp_err_t mtu_err = esp_ble_gatt_set_local_mtu(500);
-  if (mtu_err != ESP_OK)
-    ESP_LOGW(TAG, "esp_ble_gatt_set_local_mtu(500) failed: %s", esp_err_to_name(mtu_err));
-  else
-    ESP_LOGI(TAG, "Local BLE MTU preference set to 500");
+  // BLE on demand: esp32_ble::setup() (priority BLUETOOTH, before us) only queued
+  // the stack start (state ENABLE); disable() cancels it before the stack runs.
+  this->ble_demand_.configure(this->ble_mode_ == BleMode::ON_DEMAND, this->ble_timeout_);
+  if (this->ble_mode_ == BleMode::ON_DEMAND && esp32_ble::global_ble != nullptr) {
+    esp32_ble::global_ble->disable();
+    ESP_LOGI(TAG, "BLE on demand: off until switched on (auto-off after %u s without a client, 0 = never)",
+             (unsigned) (this->ble_timeout_ / 1000));
+  }
 
 #ifdef USE_EF_RPC_BACKEND
   if (this->backend_ != nullptr) {
@@ -468,6 +463,9 @@ void EfPro3emProxy::dump_config() {
   ESP_LOGCONFIG(TAG, "  rescan interval: %u ms", (unsigned) this->rescan_interval_);
   ESP_LOGCONFIG(TAG, "  current target: %s", this->target_instance_.empty() ? "(none)" : this->target_instance_.c_str());
   ESP_LOGCONFIG(TAG, "  LAN mode: %s", this->lan_mode_ == LanMode::PROXY ? "proxy" : "direct");
+  ESP_LOGCONFIG(TAG, "  BLE mode: %s  auto-off: %u s  state: %s",
+                this->ble_mode_ == BleMode::ON_DEMAND ? "on_demand" : "always", (unsigned) (this->ble_timeout_ / 1000),
+                this->ble_state());
 #ifdef USE_EF_RPC_BACKEND
   ESP_LOGCONFIG(TAG, "  backend: %s", this->backend_ != nullptr ? this->backend_->backend_name() : "forward");
 #endif
@@ -505,8 +503,24 @@ void EfPro3emProxy::loop() {
   this->notify_tick_();
 #endif
 
-  if (this->server_ == nullptr || !this->server_->is_running())
+  // BLE on demand: switch / auto-off -> esp32_ble enable()/disable() (both ble_modes).
+  this->ble_demand_tick_();
+
+  // Forward mode: mDNS discovery and target selection run with BLE on or off, so
+  // the LAN RPC proxy has a target and the identity is ready when BLE comes on.
+  bool discover = App.is_setup_complete();
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr)
+    discover = false;  // virtual meter: fixed identity, no discovery
+#endif
+  if (discover)
+    this->discovery_tick_();
+
+  if (this->server_ == nullptr || !this->server_->is_running()) {
+    if (this->ble_up_)
+      this->on_ble_down_();
     return;
+  }
 
   // Needs the server for the client list; runs before anything else BLE-related.
   this->wifi_ble_guard_();
@@ -533,22 +547,34 @@ void EfPro3emProxy::loop() {
     this->ch_data_->on_read([this](uint16_t) { this->on_data_read_(); });
 
     this->server_->enqueue_start_service(svc);
+    this->svc_ = svc;
     this->service_created_ = true;
     return;  // let the stack create the characteristics before anything else
   }
 
-#ifdef USE_EF_RPC_BACKEND
-  if (this->backend_ != nullptr) {
-    // Virtual meter: fixed identity, no mDNS discovery / target selection.
-    // apply_advertising_() itself respects a BLE pause (WiFi down).
-    if (!this->backend_adv_applied_) {
-      this->apply_advertising_();
-      this->backend_adv_applied_ = true;
-    }
-    return;
-  }
-#endif
+  if (!this->ble_up_)
+    this->on_ble_up_();
 
+  // Advertise the identity (virtual: fixed; forward: selected target) once our
+  // service runs and BLE is wanted (not while stopping). apply_advertising_()
+  // itself respects a BLE pause (WiFi down).
+  if (this->adv_pending_ && this->svc_->is_running() && this->ble_demand_.state() == BleState::ON) {
+    this->adv_pending_ = false;
+    // Once per bring-up: RUNNING (START_EVT) is only reached after every
+    // characteristic incl. its descriptors (CCCD) was created.
+    const unsigned created = (unsigned) this->ch_data_->is_created() + (unsigned) this->ch_rxc_->is_created() +
+                             (unsigned) this->ch_txc_->is_created();
+    ESP_LOGI(TAG, "Shelly-RPC service running (bring-up %u, handle 0x%04X, %u/3 characteristics, gatts_if %u)",
+             (unsigned) this->ble_up_count_, (unsigned) this->svc_->get_handle(), created,
+             (unsigned) this->server_->get_gatts_if());
+    if (!this->ef_id_.empty())
+      this->apply_advertising_();
+  }
+}
+
+// Forward mode only (not called for the virtual meter). Unchanged from the former
+// tail of loop(); before PLAN_B1b it ran only while the BLE server was running.
+void EfPro3emProxy::discovery_tick_() {
   // Periodic mDNS discovery. The first scan right after boot usually returns
   // nothing (network / mDNS responder not ready yet), so poll quickly until the
   // first meter shows up, then settle to the configured rescan interval.
@@ -811,6 +837,14 @@ void EfPro3emProxy::derive_ef_identity_(const std::string &mac_upper) {
 }
 
 void EfPro3emProxy::apply_advertising_() {
+  // BLE off, starting or stopping, or our service not running yet: keep the
+  // identity and advertise it from loop() once the service runs (adv_pending_).
+  if (!this->ble_up_ || this->svc_ == nullptr || !this->svc_->is_running() ||
+      this->ble_demand_.state() != BleState::ON) {
+    this->adv_pending_ = true;
+    ESP_LOGI(TAG, "Identity '%s' set, advertising when BLE is on", this->ef_name_.c_str());
+    return;
+  }
   // Full custom name goes into the scan response (ef_name_ is a stable member,
   // so the const char* handed to set_name stays valid until the next selection).
   esp32_ble::global_ble->set_name(this->ef_name_.c_str());
@@ -897,10 +931,7 @@ void EfPro3emProxy::wifi_ble_guard_() {
   if (now - this->wifi_down_start_ < WIFI_DOWN_BLE_PAUSE_MS)
     return;
   this->ble_paused_ = true;
-  if (this->advertising_started_) {
-    esp32_ble::global_ble->advertising_stop();
-    this->advertising_started_ = false;
-  }
+  this->release_advertising_();
   this->ble_close_last_ = now;
   const uint8_t n = this->close_ble_clients_();
   ESP_LOGW(TAG, "WiFi down >%us: BLE paused (advertising stopped, close requested for %u client(s))",
@@ -924,10 +955,118 @@ uint8_t EfPro3emProxy::close_ble_clients_() {
   return n;
 }
 
+void EfPro3emProxy::release_advertising_() {
+  if (!this->advertising_started_)
+    return;
+  esp32_ble::global_ble->advertising_stop();
+  this->advertising_started_ = false;
+}
+
+// ===========================================================================
+// BLE on demand + stack lifecycle (PLAN_B1b)
+// ===========================================================================
+void EfPro3emProxy::request_ble(bool on) {
+  ESP_LOGD(TAG, "BLE %s requested", on ? "on" : "off");
+  this->ble_demand_.request(on);
+}
+
+uint32_t EfPro3emProxy::ble_off_in_s() const { return (this->ble_demand_.remaining_ms(millis()) + 999) / 1000; }
+
+void EfPro3emProxy::ble_demand_tick_() {
+  auto *ble = esp32_ble::global_ble;
+  if (ble == nullptr)
+    return;
+  if (ble->is_failed()) {
+    if (!this->ble_fail_logged_) {
+      ESP_LOGE(TAG, "BLE stack failed; the BLE switch has no effect");
+      this->ble_fail_logged_ = true;
+    }
+    return;
+  }
+  const uint32_t now = App.get_loop_component_start_time();
+  const bool active = ble->is_active();
+  const uint8_t clients = (active && this->server_ != nullptr) ? this->server_->get_client_count() : 0;
+  switch (this->ble_demand_.tick(now, active, clients)) {
+    case BleCmd::ENABLE:
+      ESP_LOGI(TAG, "BLE on");
+      ble->enable();
+      break;
+    case BleCmd::BEGIN_STOP: {
+      if (this->ble_demand_.take_auto_off()) {
+        ESP_LOGI(TAG, "BLE auto-off: no client for %u s", (unsigned) (this->ble_timeout_ / 1000));
+      } else {
+        ESP_LOGI(TAG, "BLE off requested");
+      }
+      this->release_advertising_();
+      const uint8_t n = this->server_ != nullptr ? this->close_ble_clients_() : 0;
+      if (n > 0)
+        ESP_LOGI(TAG, "  close requested for %u BLE client(s)", (unsigned) n);
+      break;
+    }
+    case BleCmd::DISABLE:
+      ESP_LOGI(TAG, "BLE off");
+      ble->disable();
+      break;
+    case BleCmd::NONE:
+      break;
+  }
+  this->publish_ble_state_();
+}
+
+void EfPro3emProxy::publish_ble_state_() {
+#ifdef USE_SWITCH
+  const bool w = this->ble_demand_.wanted();
+  if (this->ble_switch_ != nullptr && (!this->ble_pub_valid_ || w != this->ble_pub_state_)) {
+    this->ble_switch_->publish_state(w);
+    this->ble_pub_state_ = w;
+    this->ble_pub_valid_ = true;
+  }
+#endif
+}
+
+void EfPro3emProxy::on_ble_up_() {
+  this->ble_up_ = true;
+  // No local-MTU call: Bluedroid's gatt_init() sets GATT_MAX_MTU_SIZE (517) on
+  // every stack start, which is what every onboarding so far ran with (the
+  // former esp_ble_gatt_set_local_mtu(500) in setup() always failed because the
+  // stack was not up yet).
+  if (this->ble_up_count_++ > 0) {
+    if (this->svc_->is_running()) {
+      // The stack never went down (an external ble.enable cancelled our
+      // disable in the same loop pass): the service still runs, nothing to start.
+      ESP_LOGI(TAG, "BLE back on: Shelly-RPC service still running");
+    } else {
+      // Re-enable: the server re-created our service (do_create), but starts only
+      // its device information service itself; ours must be queued again.
+      this->server_->enqueue_start_service(this->svc_);
+      ESP_LOGI(TAG, "BLE back on: restarting the Shelly-RPC service");
+    }
+  }
+  this->adv_pending_ = true;
+}
+
+void EfPro3emProxy::on_ble_down_() {
+  this->ble_up_ = false;
+  this->adv_pending_ = false;
+  // esp32_ble keeps its advertising reference count across a stack restart:
+  // release ours so on_ble_up_() -> apply_advertising_() can claim it again.
+  this->release_advertising_();
+  // Drop a half-received request / unread response of the closed connection.
+  this->req_expected_ = 0;
+  this->req_buf_.clear();
+  this->tx_buf_.clear();
+  this->tx_off_ = 0;
+  ESP_LOGI(TAG, "BLE stack stopped");
+}
+
 std::string EfPro3emProxy::status_string() const {
+  const BleState bs = this->ble_demand_.state();
+  const bool ble_off = bs == BleState::OFF || bs == BleState::STOPPING || bs == BleState::DISABLING;
 #ifdef USE_EF_RPC_BACKEND
   if (this->backend_ != nullptr) {
     std::string v = "Virtual " + this->ef_name_ + " (" + this->backend_->status_detail() + ")";
+    if (ble_off)
+      return "BLE off - " + v;
     return this->ble_paused_ ? "BLE paused (WiFi down) - " + v : v;
   }
 #endif
@@ -942,12 +1081,17 @@ std::string EfPro3emProxy::status_string() const {
     s = "Advertising " + this->ef_name_ + " -> " + this->target_ip_ + " (" + std::to_string(this->meters_.size()) +
         " found)";
   }
+  if (ble_off)
+    return "BLE off - " + s;
   if (this->ble_paused_)
     return "BLE paused (WiFi down) - " + s;
   return s;
 }
 
 std::string EfPro3emProxy::status_short() const {
+  const BleState bs = this->ble_demand_.state();
+  if (bs == BleState::OFF || bs == BleState::STOPPING || bs == BleState::DISABLING)
+    return "BLE off";
   if (this->ble_paused_)
     return "Paused (WiFi down)";
 #ifdef USE_EF_RPC_BACKEND
@@ -1219,6 +1363,16 @@ void EfTargetSelect::control(const std::string &value) {
     this->publish_state(value);
 }
 void EfTargetSelect::dump_config() { LOG_SELECT("", "EcoFlow proxy target", this); }
+#endif
+
+#ifdef USE_SWITCH
+void EfBleSwitch::dump_config() { LOG_SWITCH("", "EcoFlow proxy BLE", this); }
+
+// The proxy publishes the state (also after auto-off / external ble.disable).
+void EfBleSwitch::write_state(bool state) {
+  if (this->parent_ != nullptr)
+    this->parent_->request_ble(state);
+}
 #endif
 
 }  // namespace esphome::ef_pro3em_proxy

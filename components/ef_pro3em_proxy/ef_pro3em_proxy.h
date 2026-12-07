@@ -36,6 +36,9 @@
 #ifdef USE_SELECT
 #include "esphome/components/select/select.h"
 #endif
+#ifdef USE_SWITCH
+#include "esphome/components/switch/switch.h"
+#endif
 
 #include <string>
 #include <vector>
@@ -55,6 +58,7 @@
 #include <mdns.h>
 
 #include "rpc_types.h"
+#include "ble_demand.h"
 #include "shelly_rpc_server.h"  // empty unless USE_EF_LAN_RPC (lan_mode: proxy)
 #ifdef USE_EF_RPC_BACKEND
 #include "rpc_backend.h"
@@ -103,6 +107,20 @@ class EfPro3emProxy : public Component {
 #ifdef USE_SELECT
   void set_target_select(select::Select *sel) { this->target_select_ = sel; }
 #endif
+
+  // ---- BLE on demand (PLAN_B1b) ----
+  void set_ble_mode(BleMode m) { this->ble_mode_ = m; }
+  void set_ble_timeout(uint32_t ms) { this->ble_timeout_ = ms; }  // 0 = never
+#ifdef USE_SWITCH
+  void set_ble_switch(switch_::Switch *sw) { this->ble_switch_ = sw; }
+#endif
+  // Request the BLE stack on or off (switch, lambdas). Applied on the next loop().
+  void request_ble(bool on);
+  bool ble_wanted() const { return this->ble_demand_.wanted(); }
+  // "off" / "starting" / "on" / "stopping"
+  const char *ble_state() const { return BleDemand::state_str(this->ble_demand_.state()); }
+  // Seconds until the on_demand auto-off, 0 if none is pending.
+  uint32_t ble_off_in_s() const;
 
   // Trigger an mDNS scan now (also called periodically).
   void rescan();
@@ -164,7 +182,27 @@ class EfPro3emProxy : public Component {
 
   // ---- identity ----
   void derive_ef_identity_(const std::string &mac_upper);
-  void apply_advertising_();  // set_name + manufacturer_data + refresh
+  void apply_advertising_();  // set_name + manufacturer_data + refresh (deferred while BLE is not ready)
+  void release_advertising_();  // drop our advertising reference if we hold one
+
+  // ---- BLE on demand / stack lifecycle (PLAN_B1b) ----
+  void ble_demand_tick_();      // switch + auto-off -> esp32_ble enable()/disable()
+  void publish_ble_state_();    // switch state <- ble_demand_.wanted()
+  void on_ble_up_();            // stack (re)started and server running
+  void on_ble_down_();          // stack stopped (by us or by anyone else)
+  void discovery_tick_();       // forward mode: mDNS discovery, runs with BLE on or off
+  BleDemand ble_demand_;
+  BleMode ble_mode_{BleMode::ALWAYS};
+  uint32_t ble_timeout_{600000};
+  bool ble_up_{false};          // server running and on_ble_up_() done for this bring-up
+  uint32_t ble_up_count_{0};    // bring-ups so far (0 = first one at boot)
+  bool adv_pending_{false};     // apply_advertising_() once our service runs
+  bool ble_fail_logged_{false};
+  bool ble_pub_valid_{false};
+  bool ble_pub_state_{false};
+#ifdef USE_SWITCH
+  switch_::Switch *ble_switch_{nullptr};
+#endif
 
   // ---- WiFi/BLE coexistence guard ----
   // WiFi and BLE share the ESP32 radio; an active BLE connection can keep WiFi
@@ -206,6 +244,7 @@ class EfPro3emProxy : public Component {
   esp32_ble_server::BLECharacteristic *ch_data_{nullptr};
   esp32_ble_server::BLECharacteristic *ch_rxc_{nullptr};
   esp32_ble_server::BLECharacteristic *ch_txc_{nullptr};
+  esp32_ble_server::BLEService *svc_{nullptr};  // our Shelly-RPC service (created once, re-started on re-enable)
   bool service_created_{false};
   // We request advertising ourselves exactly once: the esp32_ble_server only
   // auto-starts advertising when a YAML service (or manufacturer_data) asks for
@@ -304,7 +343,6 @@ class EfPro3emProxy : public Component {
   std::string saved_target_;
 #ifdef USE_EF_RPC_BACKEND
   RpcBackend *backend_{nullptr};
-  bool backend_adv_applied_{false};  // identity advertised once (no target selection in virtual mode)
 #endif
 };
 
@@ -317,6 +355,19 @@ class EfTargetSelect : public select::Select, public Component {
 
  protected:
   void control(const std::string &value) override;
+  EfPro3emProxy *parent_{nullptr};
+};
+#endif
+
+#ifdef USE_SWITCH
+// Switch that turns the BLE stack on/off through the proxy (see request_ble()).
+class EfBleSwitch : public switch_::Switch, public Component {
+ public:
+  void set_parent(EfPro3emProxy *parent) { this->parent_ = parent; }
+  void dump_config() override;
+
+ protected:
+  void write_state(bool state) override;
   EfPro3emProxy *parent_{nullptr};
 };
 #endif
