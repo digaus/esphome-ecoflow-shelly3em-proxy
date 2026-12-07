@@ -343,25 +343,40 @@ bool mqtt_setconfig_wants_ecoflow_ca(const std::string &frame) {
     return false;
   const std::string server = to_lower(extract_str_raw(*cfg, "server"));
   static const std::string PORT = ":8893";
-  return server.find("ecoflow.com") != NPOS && server.size() > PORT.size() &&
-         server.compare(server.size() - PORT.size(), PORT.size(), PORT) == 0;
+  if (server.size() <= PORT.size() || server.compare(server.size() - PORT.size(), PORT.size(), PORT) != 0)
+    return false;
+  const std::string host = server.substr(0, server.size() - PORT.size());
+  static const std::string EF_DOMAIN = "ecoflow.com";
+  static const std::string EF_SUFFIX = ".ecoflow.com";
+  if (host == EF_DOMAIN)
+    return true;
+  return host.size() > EF_SUFFIX.size() &&
+         host.compare(host.size() - EF_SUFFIX.size(), EF_SUFFIX.size(), EF_SUFFIX) == 0;
 }
 
 std::string install_ca_and_rewrite(const std::string &req, const std::string &bundle, size_t chunk,
                                    const std::function<std::string(const std::string &)> &send, bool *ok) {
+  // Rewrite first: if ssl_ca cannot be rewritten, uploading the CA would be useless.
+  auto with_user_ca = rewrite_mqtt_ssl_ca(req, "user_ca.pem");
+  if (!with_user_ca.has_value()) {
+    if (ok != nullptr)
+      *ok = false;
+    return req;
+  }
   bool good = !bundle.empty() && chunk > 0;
-  std::optional<uint32_t> len;
   uint32_t id = 1;
   for (size_t off = 0; good && off < bundle.size(); off += chunk, id++) {
-    len = put_user_ca_len(send(build_put_user_ca(id, bundle.substr(off, chunk), off > 0)));
-    if (!len.has_value())
+    const std::string piece = bundle.substr(off, chunk);
+    // Cumulative stored size after this piece (append:false replaces, append:true appends).
+    auto len = put_user_ca_len(send(build_put_user_ca(id, piece, off > 0)));
+    if (!len.has_value() || *len != off + piece.size())
       good = false;
   }
-  if (good && (!len.has_value() || *len != bundle.size()))
-    good = false;
   if (ok != nullptr)
     *ok = good;
-  auto out = rewrite_mqtt_ssl_ca(req, good ? "user_ca.pem" : "*");
+  if (good)
+    return *with_user_ca;
+  auto out = rewrite_mqtt_ssl_ca(req, "*");
   return out.has_value() ? *out : req;
 }
 

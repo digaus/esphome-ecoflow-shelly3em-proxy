@@ -61,8 +61,9 @@ void neutralize_available_updates(std::string &json);
 
 // --- MQTT / EcoFlow CA (Plan A3) ---
 // True iff `frame` is an MQTT.SetConfig (method compared case-insensitively) whose
-// first "config" object has "ssl_ca":"ca.pem" AND a "server" string that contains
-// "ecoflow.com" (case-insensitive) AND ends with ":8893" -- the only EcoFlow port
+// first "config" object has "ssl_ca":"ca.pem" AND a "server" string of the form
+// "<host>:8893" where <host> (case-insensitive) is "ecoflow.com" or ends with
+// ".ecoflow.com" -- 8893 is the only EcoFlow port
 // verified to use the private EcoFlow CA (8883 serves a public DigiCert chain that
 // the standard ca.pem validates). Anything else (no server, no/other port, other
 // ssl_ca, malformed) -> false, i.e. forwarded unchanged.
@@ -70,10 +71,12 @@ bool mqtt_setconfig_wants_ecoflow_ca(const std::string &frame);
 // Uploads `bundle` in `chunk`-sized pieces via Shelly.PutUserCA using `send`
 // (request frame -> response body, "" on transport failure). First piece
 // append:false (replaces the stored file), further pieces append:true (observed
-// on fw 2.2.1); aborts on the first response without a numeric result.len.
-// Success iff the last len == bundle.size(). Returns `req` with ssl_ca rewritten
-// to "user_ca.pem" on success, "*" otherwise; `req` unchanged if the rewrite is
-// impossible. *ok (if non-null) receives the upload result.
+// on fw 2.2.1). After every piece the response's result.len (total stored size)
+// must equal the bytes sent so far; otherwise it aborts. Returns `req` with ssl_ca
+// rewritten to "user_ca.pem" on success, "*" on upload failure (also for an empty
+// bundle or chunk == 0, without sending). If ssl_ca in `req` cannot be rewritten,
+// nothing is uploaded and `req` is returned unchanged. *ok (if non-null) is true
+// iff the CA was uploaded and `req` rewritten to "user_ca.pem".
 std::string install_ca_and_rewrite(const std::string &req, const std::string &bundle, size_t chunk,
                                    const std::function<std::string(const std::string &)> &send, bool *ok);
 // Copy of `frame` with the string value of "ssl_ca" inside the first "config"
