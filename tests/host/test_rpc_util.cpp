@@ -1,0 +1,113 @@
+// Host-side tests for rpc_util. Build + run: see Verification V1.
+#include "rpc_util.h"
+#include <cstdio>
+#include <string>
+
+using namespace esphome::ef_pro3em_proxy;
+
+static int g_fail = 0;
+#define CHECK_EQ(actual, expected)                                                              \
+  do {                                                                                          \
+    auto _a = (actual);                                                                         \
+    auto _e = (expected);                                                                       \
+    if (!(_a == _e)) {                                                                          \
+      std::printf("FAIL %s:%d\n  expected: %s\n  actual:   %s\n", __FILE__, __LINE__,          \
+                  std::string(_e).c_str(), std::string(_a).c_str());                           \
+      g_fail++;                                                                                 \
+    }                                                                                           \
+  } while (0)
+#define CHECK(cond)                                                                             \
+  do {                                                                                          \
+    if (!(cond)) {                                                                              \
+      std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);                               \
+      g_fail++;                                                                                 \
+    }                                                                                           \
+  } while (0)
+
+int main() {
+  // --- existing semantics kept ---
+  CHECK_EQ(extract_method(R"({"id":1,"method":"EM.GetStatus","params":{"id":0}})"), std::string("EM.GetStatus"));
+  CHECK_EQ(extract_id_token(R"({"id":42,"method":"x"})"), std::string("42"));
+  CHECK_EQ(extract_id_token(R"({"id":"abc","method":"x"})"), std::string("\"abc\""));
+  CHECK_EQ(extract_id_token(R"({"method":"x"})"), std::string("0"));
+  {
+    std::string s = "shellypro3em-aabb x shellypro3em-aabb";
+    replace_all(s, "shellypro3em-aabb", "ecoflowpro3em-aabb");
+    CHECK_EQ(s, std::string("ecoflowpro3em-aabb x ecoflowpro3em-aabb"));
+  }
+  CHECK_EQ(to_upper("a1b2"), std::string("A1B2"));
+  CHECK_EQ(to_lower("A1B2"), std::string("a1b2"));
+
+  // --- extract_raw_value ---
+  const std::string env = R"({"id":1,"src":"dev","result":{"a":{"b":[1,2,"}"]},"c":"x\"y"}})";
+  CHECK_EQ(extract_raw_value(env, "result").value_or("<none>"), std::string(R"({"a":{"b":[1,2,"}"]},"c":"x\"y"})"));
+  CHECK_EQ(extract_raw_value(env, "src").value_or("<none>"), std::string("\"dev\""));
+  CHECK_EQ(extract_raw_value(env, "id").value_or("<none>"), std::string("1"));
+  CHECK_EQ(extract_raw_value(R"({"k" : null })", "k").value_or("<none>"), std::string("null"));
+  CHECK_EQ(extract_raw_value(R"({"k":-1.5e3,"z":0})", "k").value_or("<none>"), std::string("-1.5e3"));
+  CHECK(!extract_raw_value(env, "missing").has_value());
+  // a string VALUE equal to the key must not match
+  CHECK_EQ(extract_raw_value(R"({"name":"sys","sys":{"unixtime":5}})", "sys").value_or("<none>"),
+           std::string(R"({"unixtime":5})"));
+  CHECK(!extract_raw_value(R"({"k":{"unterminated":1)", "k").has_value());
+
+  // --- extract_str_raw (escape-aware, content stays escaped) ---
+  CHECK_EQ(extract_str_raw(R"({"id":1,"src":"a\"b","method":"x"})", "src"), std::string(R"(a\"b)"));
+  CHECK_EQ(extract_str_raw(R"({"src":5})", "src"), std::string(""));
+  CHECK_EQ(extract_str_raw(R"({"id":1})", "src"), std::string(""));
+  CHECK_EQ(inject_dst(R"({"id":1})", extract_str_raw(R"({"src":"a\"b"})", "src")),
+           std::string(R"({"dst":"a\"b","id":1})"));
+
+  // --- inject_dst ---
+  CHECK_EQ(inject_dst(R"({"id":1,"result":{}})", "cli"), std::string(R"({"dst":"cli","id":1,"result":{}})"));
+  CHECK_EQ(inject_dst(R"({})", "cli"), std::string(R"({"dst":"cli"})"));
+  CHECK_EQ(inject_dst(R"({"dst":"old","id":1})", "cli"), std::string(R"({"dst":"old","id":1})"));
+  CHECK_EQ(inject_dst(R"({"id":1})", ""), std::string(R"({"id":1})"));
+
+  // dst is inserted verbatim (already-escaped content, no double escaping)
+  CHECK_EQ(inject_dst(R"({"id":1})", R"(a\\b)"), std::string(R"({"dst":"a\\b","id":1})"));
+
+  // --- bracket matching: mismatched closers are not a JSON value ---
+  CHECK(!extract_raw_value(R"({"k":{"a":1]})", "k").has_value());
+  CHECK_EQ(frame_from_get("X", "a=%7B%22a%22%3A1%5D", 1),
+           std::string(R"({"id":1,"method":"X","params":{"a":"{\"a\":1]"}})"));
+
+  // --- url_decode / json_escape ---
+  CHECK_EQ(url_decode("a%20b+c%2Fd%zz"), std::string("a b c/d%zz"));
+  CHECK_EQ(json_escape("a\"b\\c\n\x01"), std::string("a\\\"b\\\\c\\n\\u0001"));
+
+  // --- frame_from_get ---
+  CHECK_EQ(frame_from_get("EM.GetStatus", "id=0", 7), std::string(R"({"id":7,"method":"EM.GetStatus","params":{"id":0}})"));
+  CHECK_EQ(frame_from_get("Shelly.GetStatus", "", 1), std::string(R"({"id":1,"method":"Shelly.GetStatus"})"));
+  CHECK_EQ(frame_from_get("X.Y", "on=true&name=hello%20world&cfg=%7B%22a%22%3A1%7D&neg=-2&q=%22s%22&flag", 3),
+           std::string(R"({"id":3,"method":"X.Y","params":{"on":true,"name":"hello world","cfg":{"a":1},"neg":-2,"q":"s","flag":""}})"));
+  CHECK_EQ(frame_from_get("X.Y", "v=1.2.3&w=01x", 4), std::string(R"({"id":4,"method":"X.Y","params":{"v":"1.2.3","w":"01x"}})"));
+
+  // --- http_get_body ---
+  {
+    int st = 0;
+    CHECK_EQ(http_get_body(R"({"id":1,"src":"d","result":{"x":1}})", 500, &st), std::string(R"({"x":1})"));
+    CHECK(st == 200);
+    CHECK_EQ(http_get_body(R"({"id":1,"result":null})", 500, &st), std::string("null"));
+    CHECK(st == 200);
+    CHECK_EQ(http_get_body(R"({"id":1,"src":"d","error":{"code":-103,"message":"m"}})", 500, &st),
+             std::string(R"({"code":-103,"message":"m"})"));
+    CHECK(st == 500);
+    CHECK_EQ(http_get_body("garbage", 500, &st), std::string("garbage"));
+    CHECK(st == 502);
+  }
+
+  // --- build_notify_status ---
+  CHECK_EQ(build_notify_status(
+               R"({"em:0":{"id":0,"a_act_power":1.5},"emdata:0":{"id":0},"sys":{"mac":"X","unixtime":1700000000}})",
+               "ecoflowpro3em-aa", "cli")
+               .value_or("<none>"),
+           std::string(R"({"src":"ecoflowpro3em-aa","dst":"cli","method":"NotifyStatus","params":{"ts":1700000000,"em:0":{"id":0,"a_act_power":1.5},"emdata:0":{"id":0}}})"));
+  CHECK_EQ(build_notify_status(R"({"em:0":{"id":0}})", "e", "c").value_or("<none>"),
+           std::string(R"({"src":"e","dst":"c","method":"NotifyStatus","params":{"ts":0,"em:0":{"id":0}}})"));
+  CHECK(!build_notify_status(R"({"sys":{"unixtime":1}})", "e", "c").has_value());
+
+  if (g_fail == 0)
+    std::printf("ALL TESTS PASSED\n");
+  return g_fail == 0 ? 0 : 1;
+}

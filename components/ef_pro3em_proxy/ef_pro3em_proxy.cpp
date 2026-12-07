@@ -1,4 +1,5 @@
 #include "ef_pro3em_proxy.h"
+#include "rpc_util.h"
 
 #ifdef USE_ESP32
 
@@ -46,66 +47,6 @@ static uint32_t be32(const uint8_t *p, size_t n) {
   for (size_t i = 0; i < n; i++)
     v = (v << 8) | p[i];
   return v;
-}
-
-static std::string to_lower(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-  return s;
-}
-static std::string to_upper(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
-  return s;
-}
-
-// Extract a quoted string value for `key` from a flat JSON string.
-static std::string extract_str(const std::string &json, const char *key) {
-  std::string k = std::string("\"") + key + "\"";
-  auto p = json.find(k);
-  if (p == std::string::npos)
-    return "";
-  auto c = json.find(':', p);
-  if (c == std::string::npos)
-    return "";
-  auto q1 = json.find('"', c + 1);
-  if (q1 == std::string::npos)
-    return "";
-  auto q2 = json.find('"', q1 + 1);
-  if (q2 == std::string::npos)
-    return "";
-  return json.substr(q1 + 1, q2 - q1 - 1);
-}
-
-static std::string extract_method(const std::string &json) { return extract_str(json, "method"); }
-
-// Extract the raw "id" token (numeric or string, as written) to echo it back.
-static std::string extract_id_token(const std::string &json) {
-  auto k = json.find("\"id\"");
-  if (k == std::string::npos)
-    return "0";
-  auto c = json.find(':', k);
-  if (c == std::string::npos)
-    return "0";
-  size_t i = c + 1;
-  while (i < json.size() && json[i] == ' ')
-    i++;
-  size_t j = i;
-  while (j < json.size() && json[j] != ',' && json[j] != '}')
-    j++;
-  std::string t = json.substr(i, j - i);
-  // trim
-  while (!t.empty() && (t.back() == ' ' || t.back() == '\t'))
-    t.pop_back();
-  return t.empty() ? "0" : t;
-}
-
-static void replace_all(std::string &s, const std::string &from, const std::string &to) {
-  if (from.empty())
-    return;
-  size_t pos = 0;
-  while ((pos = s.find(from, pos)) != std::string::npos) {
-    s.replace(pos, from.size(), to);
-    pos += to.size();
-  }
 }
 
 // Heap-allocated hand-off payloads passed by pointer through the FreeRTOS queues

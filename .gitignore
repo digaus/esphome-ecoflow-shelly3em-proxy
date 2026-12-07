@@ -7,3 +7,10 @@
 # Python bytecode from the external component
 __pycache__/
 *.pyc
+
+# Local planning docs (not part of the published component)
+/docs/
+
+# Host test build output and local ESPHome virtualenv
+/build/
+/.venv/
