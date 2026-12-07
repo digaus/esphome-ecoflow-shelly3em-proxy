@@ -41,6 +41,7 @@ ESPHOME_LOG_TAG(TAG, "ef_pro3em_proxy");
 static constexpr uint32_t STARTUP_SCAN_INTERVAL_MS = 4000;
 // Observation-only poll of the real meter's MQTT.GetStatus.
 static constexpr uint32_t MQTT_STATUS_INTERVAL_MS = 60000;
+static constexpr uint32_t MQTT_REBOOT_HOLD_MS = 10000;  // no MQTT poll this long after a forwarded Shelly.Reboot
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -260,7 +261,7 @@ void EfPro3emProxy::route_response_(const RpcOrigin &origin, std::string resp) {
 #ifdef USE_EF_LAN_RPC
       this->on_internal_result_(resp);
 #else
-      // Unreachable: internal polls only exist with the LAN server (lan_mode: proxy).
+      // Unreachable: NotifyStatus polls only exist with the LAN server (MQTT status polls are handled above).
       ESP_LOGD(TAG, "internal RPC result dropped (%u bytes): no consumer", (unsigned) resp.size());
 #endif
       break;
@@ -333,8 +334,11 @@ void EfPro3emProxy::mqtt_status_tick_() {
   const uint32_t now = App.get_loop_component_start_time();
   // Do not occupy the single worker with a poll against a rebooting meter: the
   // app's post-reboot WiFi.GetStatus / MQTT.GetStatus forwards must not queue behind it.
-  if (static_cast<int32_t>(now - this->mqtt_poll_hold_until_) < 0)
-    return;
+  if (this->mqtt_poll_hold_) {
+    if (now - this->mqtt_poll_hold_start_ < MQTT_REBOOT_HOLD_MS)
+      return;
+    this->mqtt_poll_hold_ = false;
+  }
   if (!this->mqtt_poll_now_ && now - this->last_mqtt_poll_ < MQTT_STATUS_INTERVAL_MS)
     return;
   RpcOrigin origin;
@@ -574,7 +578,8 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
           ESP_LOGI(TAG, "  -> MQTT.SetConfig: installing EcoFlow CA on the meter first");
         if (method_lc == "shelly.reboot") {
           // Fresh MQTT status right after the hold-off, not during the reboot.
-          this->mqtt_poll_hold_until_ = App.get_loop_component_start_time() + 10000;
+          this->mqtt_poll_hold_ = true;
+          this->mqtt_poll_hold_start_ = App.get_loop_component_start_time();
           this->mqtt_poll_now_ = true;
         }
         return;  // response delivered later from poll_forward_results_()

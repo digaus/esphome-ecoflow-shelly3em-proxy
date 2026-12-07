@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <string_view>
 
 namespace esphome::ef_pro3em_proxy {
 
@@ -342,12 +343,12 @@ bool mqtt_setconfig_wants_ecoflow_ca(const std::string &frame) {
   if (!ca || *ca != "\"ca.pem\"")
     return false;
   const std::string server = to_lower(extract_str_raw(*cfg, "server"));
-  static const std::string PORT = ":8893";
+  static constexpr std::string_view PORT = ":8893";
   if (server.size() <= PORT.size() || server.compare(server.size() - PORT.size(), PORT.size(), PORT) != 0)
     return false;
   const std::string host = server.substr(0, server.size() - PORT.size());
-  static const std::string EF_DOMAIN = "ecoflow.com";
-  static const std::string EF_SUFFIX = ".ecoflow.com";
+  static constexpr std::string_view EF_DOMAIN = "ecoflow.com";
+  static constexpr std::string_view EF_SUFFIX = ".ecoflow.com";
   if (host == EF_DOMAIN)
     return true;
   return host.size() > EF_SUFFIX.size() &&

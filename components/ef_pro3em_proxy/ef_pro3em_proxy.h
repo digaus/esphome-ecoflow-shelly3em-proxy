@@ -241,7 +241,8 @@ class EfPro3emProxy : public Component {
   uint32_t last_mqtt_poll_{0};
   bool mqtt_poll_pending_{false};
   bool mqtt_poll_now_{true};
-  uint32_t mqtt_poll_hold_until_{0};  // no poll right after a forwarded Shelly.Reboot
+  bool mqtt_poll_hold_{false};         // no poll right after a forwarded Shelly.Reboot
+  uint32_t mqtt_poll_hold_start_{0};  // start of that hold-off (elapsed-time compare, wrap-safe)
 
   // WiFi stub state
   std::string fake_ssid_;
