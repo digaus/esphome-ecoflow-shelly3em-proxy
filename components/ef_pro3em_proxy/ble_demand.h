@@ -1,0 +1,174 @@
+#pragma once
+
+// BLE on-demand state machine (PLAN_B1b). Pure logic, no ESPHome / ESP-IDF
+// includes, so it is host-tested (tests/host/test_ble_demand.cpp). The proxy
+// feeds it the observed stack state and the client count once per loop() and
+// executes the returned command. All time compares are wrap-safe (uint32_t).
+
+#include <cstdint>
+
+namespace esphome::ef_pro3em_proxy {
+
+// YAML `ble_mode` (codegen enum, see __init__.py).
+enum class BleMode : uint8_t { ALWAYS, ON_DEMAND };
+
+enum class BleCmd : uint8_t {
+  NONE,
+  ENABLE,      // call esp32_ble::global_ble->enable()
+  BEGIN_STOP,  // release our advertising reference + close all BLE clients
+  DISABLE,     // call esp32_ble::global_ble->disable()
+};
+
+enum class BleState : uint8_t { OFF, STARTING, ON, STOPPING, DISABLING };
+
+class BleDemand {
+ public:
+  // After BEGIN_STOP, wait at most this long for the clients to disconnect.
+  // Also: an active stack seen this long after our DISABLE was re-enabled by
+  // someone else (external ble.enable cancelled our disable) -> adopt ON.
+  static constexpr uint32_t STOP_GRACE_MS = 1000;
+  // After our ENABLE, a stack still inactive this long means the queued enable
+  // was cancelled (external ble.disable) -> adopt OFF. esp32_ble brings the
+  // stack up synchronously in its next loop(), so 2 s is far above normal.
+  static constexpr uint32_t START_GRACE_MS = 2000;
+
+  // on_demand: BLE is off after boot and turns itself off after timeout_ms
+  // without a connected client (0 = never). always: BLE is wanted after boot,
+  // no auto-off.
+  void configure(bool on_demand, uint32_t timeout_ms) {
+    this->on_demand_ = on_demand;
+    this->timeout_ms_ = timeout_ms;
+    this->wanted_ = !on_demand;
+  }
+
+  // Switch / API request. Latched; evaluated by tick().
+  void request(bool on) { this->wanted_ = on; }
+
+  // Once per loop. active: esp32_ble is_active(); clients: connected BLE
+  // clients (0 while the stack is off).
+  BleCmd tick(uint32_t now, bool active, uint8_t clients) {
+    switch (this->state_) {
+      case BleState::OFF:
+        if (active) {  // brought up by someone else (or still up from boot): adopt it
+          this->state_ = BleState::ON;
+          this->wanted_ = true;
+          this->idle_since_ = now;
+          return BleCmd::NONE;
+        }
+        if (this->wanted_) {
+          this->state_ = BleState::STARTING;
+          this->start_at_ = now;
+          return BleCmd::ENABLE;
+        }
+        return BleCmd::NONE;
+      case BleState::STARTING:
+        if (active) {
+          this->state_ = BleState::ON;
+          this->idle_since_ = now;
+          return BleCmd::NONE;
+        }
+        if (!this->wanted_) {
+          // Switched off before the stack came up: disable() cancels a still
+          // queued enable, so the stack cannot come up later and be adopted.
+          this->state_ = BleState::DISABLING;
+          this->disable_at_ = now;
+          return BleCmd::DISABLE;
+        }
+        if (now - this->start_at_ >= START_GRACE_MS) {
+          // Our queued enable was cancelled (external ble.disable in the same
+          // loop pass): adopt OFF, the switch follows. No command, no retry.
+          this->state_ = BleState::OFF;
+          this->wanted_ = false;
+        }
+        return BleCmd::NONE;
+      case BleState::ON:
+        if (!active) {  // disabled by someone else: adopt it
+          this->state_ = BleState::OFF;
+          this->wanted_ = false;
+          return BleCmd::NONE;
+        }
+        if (clients > 0)
+          this->idle_since_ = now;  // timer held while connected, restarts at the last disconnect
+        if (this->wanted_ && this->on_demand_ && this->timeout_ms_ != 0 &&
+            now - this->idle_since_ >= this->timeout_ms_) {
+          this->wanted_ = false;
+          this->auto_off_ = true;
+        }
+        if (!this->wanted_) {
+          this->state_ = BleState::STOPPING;
+          this->stop_start_ = now;
+          return BleCmd::BEGIN_STOP;
+        }
+        return BleCmd::NONE;
+      case BleState::STOPPING:
+        if (!active) {
+          this->state_ = BleState::OFF;
+          return BleCmd::NONE;
+        }
+        if (clients == 0 || now - this->stop_start_ >= STOP_GRACE_MS) {
+          this->state_ = BleState::DISABLING;
+          this->disable_at_ = now;
+          return BleCmd::DISABLE;
+        }
+        return BleCmd::NONE;
+      case BleState::DISABLING:
+        if (!active) {
+          this->state_ = BleState::OFF;
+        } else if (now - this->disable_at_ >= STOP_GRACE_MS) {
+          // disable() makes is_active() false at once, so a stack still active
+          // after the grace was re-enabled by someone else (external ble.enable
+          // in the same loop pass cancelled our disable): adopt ON.
+          this->state_ = BleState::ON;
+          this->wanted_ = true;
+          this->idle_since_ = now;
+        }
+        return BleCmd::NONE;
+    }
+    return BleCmd::NONE;
+  }
+
+  BleState state() const { return this->state_; }
+  bool wanted() const { return this->wanted_; }
+  // True once after an auto-off was decided (for the log line); reading clears it.
+  bool take_auto_off() {
+    bool v = this->auto_off_;
+    this->auto_off_ = false;
+    return v;
+  }
+  // Milliseconds until auto-off; 0 if none is pending (not ON, always mode,
+  // timeout 0). While a client is connected it stays at the full timeout.
+  uint32_t remaining_ms(uint32_t now) const {
+    if (this->state_ != BleState::ON || !this->on_demand_ || this->timeout_ms_ == 0 || !this->wanted_)
+      return 0;
+    const uint32_t idle = now - this->idle_since_;
+    return idle >= this->timeout_ms_ ? 0 : this->timeout_ms_ - idle;
+  }
+
+  static const char *state_str(BleState s) {
+    switch (s) {
+      case BleState::OFF:
+        return "off";
+      case BleState::STARTING:
+        return "starting";
+      case BleState::ON:
+        return "on";
+      case BleState::STOPPING:
+      case BleState::DISABLING:
+        return "stopping";
+    }
+    return "off";
+  }
+
+ protected:
+  BleState state_{BleState::OFF};
+  bool on_demand_{false};
+  bool wanted_{true};
+  bool auto_off_{false};
+  uint32_t timeout_ms_{0};
+  uint32_t idle_since_{0};
+  uint32_t stop_start_{0};
+  uint32_t start_at_{0};    // tick of our last ENABLE
+  uint32_t disable_at_{0};  // tick of our last DISABLE
+};
+
+}  // namespace esphome::ef_pro3em_proxy
