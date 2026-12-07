@@ -7,6 +7,7 @@
 #ifdef USE_ESP32
 
 #include "esphome/components/ef_pro3em_proxy/ef_pro3em_proxy.h"
+#include "esphome/components/ef_pro3em_proxy/log_redact.h"
 
 #include "em_model.h"
 #include "em_source.h"
@@ -31,7 +32,12 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
 
   // ---- codegen ----
   void set_proxy(ef_pro3em_proxy::EfPro3emProxy *p) { this->proxy_ = p; }
-  void set_identity_mac(const std::string &mac) { this->identity_mac_ = mac; }  // 12 upper hex (validated)
+  // Normalised here (same rule as the proxy): 12 upper hex digits; anything else
+  // is logged once in setup() and falls back to the ESP WiFi MAC.
+  void set_identity_mac(const std::string &mac) {
+    this->identity_mac_ = ef_pro3em_proxy::normalize_mac12(mac);
+    this->identity_mac_invalid_ = !mac.empty() && this->identity_mac_.empty();
+  }
   void set_nominal_voltage(float v) { this->opts_.nominal_voltage = v; }
   void set_frequency(float f) { this->opts_.frequency = f; }
   void set_stale_timeout(uint32_t ms) { this->stale_timeout_ = ms; }
@@ -109,7 +115,8 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   ef_pro3em_proxy::EfPro3emProxy *proxy_{nullptr};
   EmSource *source_{nullptr};
   MqttLink *mqtt_link_{nullptr};
-  std::string identity_mac_;  // "" = ESP WiFi MAC
+  std::string identity_mac_;  // normalised 12 upper hex; "" = ESP WiFi MAC
+  bool identity_mac_invalid_{false};
   DeriveOpts opts_;
   uint32_t stale_timeout_{15000};
   StalePolicy on_stale_{StalePolicy::ZERO};
@@ -119,6 +126,7 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   uint32_t last_ok_ms_{0};
   bool ever_ok_{false};
   bool forced_stale_{false};  // mark_stale() until the next accepted sample
+  bool timed_out_{false};     // stale_timeout latched in loop() (survives millis() wrap)
   bool fail_logged_{false};   // first failure after a valid sample already logged
   uint32_t fail_count_{0};
   uint32_t sample_seq_{0};

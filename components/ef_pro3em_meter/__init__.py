@@ -52,9 +52,15 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_FREQUENCY, default=50.0): cv.float_range(
                 min=45.0, max=65.0
             ),
-            cv.Optional(
-                CONF_STALE_TIMEOUT, default="15s"
-            ): cv.positive_time_period_milliseconds,
+            # min 5s: at least 2s and above the example feed period (2s) with
+            # margin, so the state does not flap; 0 would mean "stale forever".
+            # max 24h keeps the uint32 ms arithmetic far from its 2^32 wrap.
+            cv.Optional(CONF_STALE_TIMEOUT, default="15s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(
+                    min=cv.TimePeriod(seconds=5), max=cv.TimePeriod(hours=24)
+                ),
+            ),
             cv.Optional(CONF_ON_STALE, default="zero"): cv.enum(
                 STALE_POLICIES, lower=True
             ),

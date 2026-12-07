@@ -50,6 +50,8 @@ static const char *const BASE_METHODS[] = {"Shelly.GetDeviceInfo", "Shelly.Check
 // lifecycle
 // ===========================================================================
 void EfPro3emMeter::setup() {
+  if (this->identity_mac_invalid_)
+    ESP_LOGE(TAG, "invalid identity_mac (not 12 hex digits), using the ESP WiFi MAC %s", this->identity_mac().c_str());
   this->mqtt_pref_ = global_preferences->make_preference<MqttPref>(fnv1_hash("ef_pro3em_meter_mqtt_v1"));
   MqttPref p{};
   std::string stored_mac;
@@ -70,6 +72,10 @@ void EfPro3emMeter::setup() {
 void EfPro3emMeter::loop() {
   if (this->source_ != nullptr)
     this->source_->loop();
+  // Latch the timeout long before (now - last_ok_ms_) can wrap (2^32 ms, ~49.7 days),
+  // so a source that stays dead that long is not served as live again.
+  if (this->ever_ok_ && !this->timed_out_ && (millis() - this->last_ok_ms_) >= this->stale_timeout_)
+    this->timed_out_ = true;
   const char *st = this->source_state();
   if (st != this->logged_state_) {
     const char *policy = this->on_stale_ == StalePolicy::ZERO ? "serving 0 W" : "holding last values";
@@ -129,6 +135,7 @@ void EfPro3emMeter::publish_sample(const SampleIn &s) {
   this->last_ok_ms_ = millis();
   this->ever_ok_ = true;
   this->forced_stale_ = false;
+  this->timed_out_ = false;
   this->fail_logged_ = false;
   this->sample_seq_++;
   this->sample_callback_.call();
@@ -148,7 +155,9 @@ void EfPro3emMeter::mark_stale() {
 }
 
 bool EfPro3emMeter::is_stale_(uint32_t now) const {
-  return this->ever_ok_ && (this->forced_stale_ || (now - this->last_ok_ms_) >= this->stale_timeout_);  // wrap-safe
+  // The direct comparison covers the time until loop() has latched timed_out_.
+  return this->ever_ok_ &&
+         (this->forced_stale_ || this->timed_out_ || (now - this->last_ok_ms_) >= this->stale_timeout_);
 }
 
 const char *EfPro3emMeter::source_state() const {
@@ -209,7 +218,8 @@ std::string EfPro3emMeter::shelly_status_result() {
     struct tm t;
     localtime_r(&now, &t);
     char hm[8];
-    strftime(hm, sizeof(hm), "%H:%M", &t);
+    // snprintf instead of strftime: strftime links newlib's tzset/scanf chain (~23 KB Flash).
+    snprintf(hm, sizeof(hm), "%02d:%02d", t.tm_hour, t.tm_min);
     p.time_hhmm = hm;
   }
   p.uptime_s = static_cast<uint32_t>(esp_timer_get_time() / 1000000);
