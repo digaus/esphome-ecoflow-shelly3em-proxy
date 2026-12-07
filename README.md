@@ -230,13 +230,15 @@ reports `connected:false` until the MQTT client exists.
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `identity_mac` | ESP WiFi MAC | 12 hex digits; the meter appears as `EcoFlowPro3EM-<MAC>` / `ecoflowpro3em-<mac>` |
-| `nominal_voltage` | `230.0` | V, used when the source has no voltage (current = \|P\| / V) |
-| `frequency` | `50.0` | Hz, used when the source has no frequency |
+| `nominal_voltage` | `230.0` | V, used when the source has no voltage (current = \|P\| / V) (allowed: 100 – 400) |
+| `frequency` | `50.0` | Hz, used when the source has no frequency (allowed: 45 – 65) |
 | `stale_timeout` | `15s` | no valid sample for this long → stale (allowed: 5s – 24h) |
-| `on_stale` | `zero` | `zero`: power, current and power factor go to 0 (voltage/frequency kept); `hold`: keep the last values. Energy counters are always held |
+| `on_stale` | `zero` | `zero`: power, apparent power, current and power factor go to 0 (voltage/frequency kept); `hold`: keep the last values. Energy counters are always held. Before the first sample the meter reports 0 W |
 
 Behaviour differences to the forwarding proxy:
 - `WiFi.GetStatus` / `WiFi.Scan` report the ESP's real WiFi (no scan: only the connected AP).
+- `WiFi.SetConfig` is acknowledged; the ESP's WiFi is not touched.
+- `Shelly.Update` is rejected (error `-109`).
 - `Shelly.Reboot` is acknowledged but **ignored**.
 - `BLE.SetConfig` / `Sys.SetConfig` are acknowledged without effect.
 - `EMData.GetStatus` returns an error until the source delivers energy counters.
