@@ -223,6 +223,36 @@ static void test_total_mode_minimal_and_missing() {
   CHECK(bad == 0);
 }
 
+static void test_total_mode_unusable_energy() {
+  // Configured but unusable energy in total mode: all six values NAN, never 0 Wh on b/c.
+  const float bad_energy[] = {NAN, -1.0f};
+  for (float e : bad_energy) {
+    SensorReadings r;
+    r.total_mode = true;
+    set(r, 0, FIELD_POWER, 300.0f);
+    set(r, 0, FIELD_ENERGY, e);
+    set(r, 0, FIELD_ENERGY_RETURNED, 10.0f);
+    SampleIn s;
+    int bad;
+    CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+    for (int p = 0; p < 3; p++)
+      CHECK(std::isnan(s.en[p].act) && std::isnan(s.en[p].act_ret));
+    CHECK(!derive_emdata(s).valid);
+  }
+  SensorReadings r;  // valid energy, NAN energy_returned (en[0].act is set before the failure)
+  r.total_mode = true;
+  set(r, 0, FIELD_POWER, 300.0f);
+  set(r, 0, FIELD_ENERGY, 1000.0f);
+  set(r, 0, FIELD_ENERGY_RETURNED, NAN);
+  SampleIn s;
+  int bad;
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  CHECK_NEAR(s.ph[0].power, 300.0);
+  for (int p = 0; p < 3; p++)
+    CHECK(std::isnan(s.en[p].act) && std::isnan(s.en[p].act_ret));
+  CHECK(!derive_emdata(s).valid);
+}
+
 static void test_publish_due() {
   // heartbeat: args are (now, last_publish, pending, pending_since, interval, settle)
   CHECK(!publish_due(1000, 500, false, 0, 1000, 100));
@@ -311,6 +341,10 @@ static void test_freshness_mixed_total_and_unconfigured() {
   note_power_update(&t, 0, 0);
   note_power_update(&t, 5, 0);  // out of range: ignored
   CHECK(check_power_freshness(&t, true, 10, 15000) == -1);
+  t.fresh[0].is_ha = true;  // HA slot in total mode: link down -> slot 0 not fresh
+  CHECK(check_power_freshness(&t, true, 20, 15000) == -1);
+  CHECK(check_power_freshness(&t, false, 20, 15000) == 0);
+  CHECK(t.fresh[0].seen);  // link state alone does not clear seen (only on_ha_link_lost does)
 }
 
 int main() {
@@ -325,6 +359,7 @@ int main() {
   test_unusable_energy_drops_all_energy();
   test_total_mode();
   test_total_mode_minimal_and_missing();
+  test_total_mode_unusable_energy();
   test_publish_due();
   test_freshness_local();
   test_freshness_local_latch_and_wrap();
