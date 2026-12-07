@@ -311,4 +311,103 @@ void neutralize_available_updates(std::string &json) {
   }
 }
 
+// Span [begin, end) of the value of the first `"key":` at or after `from`, limited to `limit`.
+static bool value_span(const std::string &json, const std::string &key, size_t from, size_t limit, size_t *b,
+                       size_t *e) {
+  const std::string k = "\"" + key + "\"";
+  size_t p = from;
+  while ((p = json.find(k, p)) != NPOS && p < limit) {
+    size_t c = skip_ws(json, p + k.size());
+    if (c < limit && json[c] == ':') {
+      size_t v = skip_ws(json, c + 1);
+      size_t end = value_end(json, v);
+      if (end == NPOS || end > limit)
+        return false;
+      *b = v;
+      *e = end;
+      return true;
+    }
+    p += k.size();
+  }
+  return false;
+}
+
+bool mqtt_setconfig_wants_ecoflow_ca(const std::string &frame) {
+  if (to_lower(extract_method(frame)) != "mqtt.setconfig")
+    return false;
+  auto cfg = extract_raw_value(frame, "config");
+  if (!cfg || cfg->empty() || cfg->front() != '{')
+    return false;
+  auto ca = extract_raw_value(*cfg, "ssl_ca");
+  if (!ca || *ca != "\"ca.pem\"")
+    return false;
+  const std::string server = to_lower(extract_str_raw(*cfg, "server"));
+  static const std::string PORT = ":8893";
+  return server.find("ecoflow.com") != NPOS && server.size() > PORT.size() &&
+         server.compare(server.size() - PORT.size(), PORT.size(), PORT) == 0;
+}
+
+std::string install_ca_and_rewrite(const std::string &req, const std::string &bundle, size_t chunk,
+                                   const std::function<std::string(const std::string &)> &send, bool *ok) {
+  bool good = !bundle.empty() && chunk > 0;
+  std::optional<uint32_t> len;
+  uint32_t id = 1;
+  for (size_t off = 0; good && off < bundle.size(); off += chunk, id++) {
+    len = put_user_ca_len(send(build_put_user_ca(id, bundle.substr(off, chunk), off > 0)));
+    if (!len.has_value())
+      good = false;
+  }
+  if (good && (!len.has_value() || *len != bundle.size()))
+    good = false;
+  if (ok != nullptr)
+    *ok = good;
+  auto out = rewrite_mqtt_ssl_ca(req, good ? "user_ca.pem" : "*");
+  return out.has_value() ? *out : req;
+}
+
+std::optional<std::string> rewrite_mqtt_ssl_ca(const std::string &frame, const std::string &new_ca) {
+  size_t cb, ce, sb, se;
+  if (!value_span(frame, "config", 0, frame.size(), &cb, &ce) || frame[cb] != '{')
+    return std::nullopt;
+  if (!value_span(frame, "ssl_ca", cb, ce, &sb, &se) || frame[sb] != '"')
+    return std::nullopt;
+  std::string out = frame;
+  out.replace(sb, se - sb, "\"" + new_ca + "\"");
+  return out;
+}
+
+std::string build_put_user_ca(uint32_t id, const std::string &chunk, bool append) {
+  return std::string("{\"id\":") + std::to_string(id) +
+         ",\"src\":\"ef_proxy\",\"method\":\"Shelly.PutUserCA\",\"params\":{\"data\":\"" + json_escape(chunk) +
+         "\",\"append\":" + (append ? "true" : "false") + "}}";
+}
+
+std::optional<uint32_t> put_user_ca_len(const std::string &resp) {
+  auto res = extract_raw_value(resp, "result");
+  if (!res || res->empty() || res->front() != '{')
+    return std::nullopt;
+  auto len = extract_raw_value(*res, "len");
+  if (!len || len->empty() || len->size() > 9)
+    return std::nullopt;
+  uint32_t v = 0;
+  for (char c : *len) {
+    if (c < '0' || c > '9')
+      return std::nullopt;
+    v = v * 10 + static_cast<uint32_t>(c - '0');
+  }
+  return v;
+}
+
+std::optional<bool> mqtt_status_connected(const std::string &resp) {
+  auto res = extract_raw_value(resp, "result");
+  if (!res || res->empty() || res->front() != '{')
+    return std::nullopt;
+  auto c = extract_raw_value(*res, "connected");
+  if (c && *c == "true")
+    return true;
+  if (c && *c == "false")
+    return false;
+  return std::nullopt;
+}
+
 }  // namespace esphome::ef_pro3em_proxy

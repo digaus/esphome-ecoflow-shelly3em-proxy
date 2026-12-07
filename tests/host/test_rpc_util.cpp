@@ -1,7 +1,9 @@
 // Host-side tests for rpc_util. Build + run: see Verification V1.
 #include "rpc_util.h"
 #include <cstdio>
+#include <functional>
 #include <string>
+#include <vector>
 
 using namespace esphome::ef_pro3em_proxy;
 
@@ -134,6 +136,119 @@ int main() {
     s = R"({"available_updates":{"s":1)";  // malformed: left untouched
     neutralize_available_updates(s);
     CHECK_EQ(s, std::string(R"({"available_updates":{"s":1)"));
+  }
+
+  // --- Plan A3: MQTT EcoFlow CA ---
+  {
+    const std::string sc =
+        R"({"id":7,"src":"app","method":"MQTT.SetConfig","params":{"config":{"enable":true,"server":"mqtt-e.ecoflow.com:8893","client_id":"SM3A","user":"device-x","pass":"p","ssl_ca":"ca.pem","topic_prefix":"/shelly/x"}}})";
+    CHECK(mqtt_setconfig_wants_ecoflow_ca(sc));
+    CHECK(mqtt_setconfig_wants_ecoflow_ca(
+        R"({"id":1,"method":"mqtt.setconfig","params":{"config":{"ssl_ca" : "ca.pem","server":"MQTT-E.EcoFlow.com:8893"}}})"));
+    // not matching
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(
+        R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"server":"mqtt-e.ecoflow.com:8883","ssl_ca":"*"}}})"));
+    // 8883 + ca.pem validates against public DigiCert -> must pass through unchanged
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(
+        R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"server":"mqtt-e.ecoflow.com:8883","ssl_ca":"ca.pem"}}})"));
+    // no port (default 8883) -> unchanged
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(
+        R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"server":"mqtt-e.ecoflow.com","ssl_ca":"ca.pem"}}})"));
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(
+        R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"server":"broker.local:8883","ssl_ca":"ca.pem"}}})"));
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"ssl_ca":"ca.pem"}}})"));
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(
+        R"({"id":1,"method":"MQTT.GetConfig","params":{"config":{"server":"mqtt-e.ecoflow.com","ssl_ca":"ca.pem"}}})"));
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(
+        R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"server":"mqtt-e.ecoflow.com","ssl_ca":null}}})"));
+    CHECK(!mqtt_setconfig_wants_ecoflow_ca(R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"server":)"));
+
+    CHECK_EQ(rewrite_mqtt_ssl_ca(sc, "user_ca.pem").value_or("<none>"),
+             std::string(R"({"id":7,"src":"app","method":"MQTT.SetConfig","params":{"config":{"enable":true,"server":"mqtt-e.ecoflow.com:8893","client_id":"SM3A","user":"device-x","pass":"p","ssl_ca":"user_ca.pem","topic_prefix":"/shelly/x"}}})"));
+    CHECK_EQ(rewrite_mqtt_ssl_ca(R"({"params":{"config":{"ssl_ca" : "ca.pem"}}})", "*").value_or("<none>"),
+             std::string(R"({"params":{"config":{"ssl_ca" : "*"}}})"));
+    // "ssl_ca" outside config is not touched; only the one inside config
+    CHECK_EQ(rewrite_mqtt_ssl_ca(R"({"note":"ssl_ca","params":{"config":{"ssl_ca":"ca.pem"}}})", "*").value_or("<none>"),
+             std::string(R"({"note":"ssl_ca","params":{"config":{"ssl_ca":"*"}}})"));
+    CHECK(!rewrite_mqtt_ssl_ca(R"({"params":{"config":{"server":"x"}}})", "*").has_value());
+    CHECK(!rewrite_mqtt_ssl_ca(R"({"params":{"config":{"ssl_ca":null}}})", "*").has_value());
+
+    CHECK_EQ(build_put_user_ca(3, "-----BEGIN\nAB\"C\n", true),
+             std::string(R"({"id":3,"src":"ef_proxy","method":"Shelly.PutUserCA","params":{"data":"-----BEGIN\nAB\"C\n","append":true}})"));
+    CHECK_EQ(build_put_user_ca(1, "x", false),
+             std::string(R"({"id":1,"src":"ef_proxy","method":"Shelly.PutUserCA","params":{"data":"x","append":false}})"));
+
+    CHECK(put_user_ca_len(R"({"id":1,"src":"shellypro3em-ec","result":{"len": 2815}})").value_or(0) == 2815);
+    CHECK(put_user_ca_len(R"({"id":1,"result":{"len":1024}})").value_or(0) == 1024);
+    CHECK(!put_user_ca_len(R"({"id":1,"error":{"code":-103,"message":"x"}})").has_value());
+    CHECK(!put_user_ca_len(R"({"id":1,"result":{"len":"12"}})").has_value());
+    CHECK(!put_user_ca_len("").has_value());
+
+    CHECK(mqtt_status_connected(R"({"id":0,"result":{"connected":true}})").value_or(false) == true);
+    CHECK(mqtt_status_connected(R"({"id":0,"result":{"connected": false}})").value_or(true) == false);
+    CHECK(!mqtt_status_connected(R"({"id":0,"error":{"code":-114,"message":"x"}})").has_value());
+    CHECK(!mqtt_status_connected("").has_value());
+
+    // --- install_ca_and_rewrite (fake transport) ---
+    const std::string bundle = "AAAAABBBBBCC";  // 12 bytes, chunk 5 -> 3 pieces
+    auto run = [&](std::function<std::string(int, const std::string &)> answer, bool *ok,
+                   std::vector<std::string> *sent) {
+      int n = 0;
+      return install_ca_and_rewrite(
+          sc, bundle, 5,
+          [&](const std::string &f) {
+            sent->push_back(f);
+            return answer(n++, f);
+          },
+          ok);
+    };
+    {
+      // success: cumulative len, exact append flags, user_ca.pem
+      bool ok = false;
+      std::vector<std::string> sent;
+      const int tot[] = {5, 10, 12};
+      auto out = run([&](int i, const std::string &) {
+        return std::string(R"({"id":1,"result":{"len":)") + std::to_string(tot[i]) + "}}";
+      }, &ok, &sent);
+      CHECK(ok);
+      CHECK(sent.size() == 3);
+      CHECK_EQ(sent[0], build_put_user_ca(1, "AAAAA", false));
+      CHECK_EQ(sent[1], build_put_user_ca(2, "BBBBB", true));
+      CHECK_EQ(sent[2], build_put_user_ca(3, "CC", true));
+      CHECK_EQ(out, rewrite_mqtt_ssl_ca(sc, "user_ca.pem").value_or("<none>"));
+    }
+    {
+      // error envelope on chunk 2 -> abort, "*"
+      bool ok = true;
+      std::vector<std::string> sent;
+      auto out = run([&](int i, const std::string &) {
+        return i == 1 ? std::string(R"({"id":2,"error":{"code":-103,"message":"x"}})")
+                      : std::string(R"({"id":1,"result":{"len":5}})");
+      }, &ok, &sent);
+      CHECK(!ok);
+      CHECK(sent.size() == 2);
+      CHECK_EQ(out, rewrite_mqtt_ssl_ca(sc, "*").value_or("<none>"));
+    }
+    {
+      // short final len (old replace semantics) -> "*"
+      bool ok = true;
+      std::vector<std::string> sent;
+      auto out = run([&](int i, const std::string &) {
+        return std::string(R"({"id":1,"result":{"len":)") + std::to_string(i == 2 ? 2 : 5 * (i + 1)) + "}}";
+      }, &ok, &sent);
+      CHECK(!ok);
+      CHECK(sent.size() == 3);
+      CHECK_EQ(out, rewrite_mqtt_ssl_ca(sc, "*").value_or("<none>"));
+    }
+    {
+      // transport failure on chunk 1 -> "*", nothing else sent
+      bool ok = true;
+      std::vector<std::string> sent;
+      auto out = run([&](int, const std::string &) { return std::string(); }, &ok, &sent);
+      CHECK(!ok);
+      CHECK(sent.size() == 1);
+      CHECK_EQ(out, rewrite_mqtt_ssl_ca(sc, "*").value_or("<none>"));
+    }
   }
 
   if (g_fail == 0)

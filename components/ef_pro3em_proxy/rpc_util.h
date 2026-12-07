@@ -5,6 +5,7 @@
 // first occurrence of "key": wins. Shelly envelopes put id/src/dst/result/error
 // before any payload keys, which is what makes this safe enough here.
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -57,5 +58,34 @@ std::optional<std::string> build_notify_status(const std::string &getstatus_resu
 // Replace every object value of "available_updates" with {} in place, so the
 // real meter's own firmware offers never reach the EcoFlow side.
 void neutralize_available_updates(std::string &json);
+
+// --- MQTT / EcoFlow CA (Plan A3) ---
+// True iff `frame` is an MQTT.SetConfig (method compared case-insensitively) whose
+// first "config" object has "ssl_ca":"ca.pem" AND a "server" string that contains
+// "ecoflow.com" (case-insensitive) AND ends with ":8893" -- the only EcoFlow port
+// verified to use the private EcoFlow CA (8883 serves a public DigiCert chain that
+// the standard ca.pem validates). Anything else (no server, no/other port, other
+// ssl_ca, malformed) -> false, i.e. forwarded unchanged.
+bool mqtt_setconfig_wants_ecoflow_ca(const std::string &frame);
+// Uploads `bundle` in `chunk`-sized pieces via Shelly.PutUserCA using `send`
+// (request frame -> response body, "" on transport failure). First piece
+// append:false (replaces the stored file), further pieces append:true (observed
+// on fw 2.2.1); aborts on the first response without a numeric result.len.
+// Success iff the last len == bundle.size(). Returns `req` with ssl_ca rewritten
+// to "user_ca.pem" on success, "*" otherwise; `req` unchanged if the rewrite is
+// impossible. *ok (if non-null) receives the upload result.
+std::string install_ca_and_rewrite(const std::string &req, const std::string &bundle, size_t chunk,
+                                   const std::function<std::string(const std::string &)> &send, bool *ok);
+// Copy of `frame` with the string value of "ssl_ca" inside the first "config"
+// object replaced by "<new_ca>" (new_ca is a plain literal such as user_ca.pem or *,
+// inserted without escaping). nullopt if config/ssl_ca is missing or not a string.
+std::optional<std::string> rewrite_mqtt_ssl_ca(const std::string &frame, const std::string &new_ca);
+// {"id":<id>,"src":"ef_proxy","method":"Shelly.PutUserCA","params":{"data":"<escaped chunk>","append":<bool>}}
+std::string build_put_user_ca(uint32_t id, const std::string &chunk, bool append);
+// "len" number from a Shelly.PutUserCA response envelope ({"result":{"len": N}}),
+// nullopt on error envelope / missing / non-numeric.
+std::optional<uint32_t> put_user_ca_len(const std::string &resp);
+// "connected" from an MQTT.GetStatus response envelope; nullopt if not true/false.
+std::optional<bool> mqtt_status_connected(const std::string &resp);
 
 }  // namespace esphome::ef_pro3em_proxy
