@@ -1,9 +1,18 @@
 import logging
 
 import esphome.codegen as cg
+from esphome.components import socket
 from esphome.components.ef_pro3em_proxy import EfPro3emProxy
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_PLATFORM
+from esphome.const import (
+    CONF_ID,
+    CONF_PASSWORD,
+    CONF_PLATFORM,
+    CONF_PORT,
+    CONF_TIMEOUT,
+    CONF_UPDATE_INTERVAL,
+    CONF_USERNAME,
+)
 import esphome.final_validate as fv
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,11 +31,15 @@ CONF_NOMINAL_VOLTAGE = "nominal_voltage"
 CONF_FREQUENCY = "frequency"
 CONF_STALE_TIMEOUT = "stale_timeout"
 CONF_ON_STALE = "on_stale"
+CONF_SHELLY_GEN1 = "shelly_gen1"
+CONF_HOST = "host"  # not in esphome.const (2026.11.2)
 
 ef_pro3em_meter_ns = cg.esphome_ns.namespace("ef_pro3em_meter")
 EfPro3emMeter = ef_pro3em_meter_ns.class_("EfPro3emMeter", cg.Component)
 StalePolicy = ef_pro3em_meter_ns.enum("StalePolicy", is_class=True)
 STALE_POLICIES = {"zero": StalePolicy.ZERO, "hold": StalePolicy.HOLD}
+# EmSource implementation (PLAN_B2); not a Component, driven by EfPro3emMeter.
+Gen1Source = ef_pro3em_meter_ns.class_("Gen1Source")
 
 
 def _identity_mac(value):
@@ -38,6 +51,65 @@ def _identity_mac(value):
             "\"AA:BB:CC:DD:EE:FF\" (quote it in YAML)"
         )
     return mac
+
+
+def _gen1_username(value):
+    value = cv.string_strict(value)
+    # Gen1 /settings/login: username length 1..50; ':' would break Basic auth.
+    if not 1 <= len(value) <= 50 or ":" in value:
+        raise cv.Invalid("username must be 1-50 characters without ':'")
+    return value
+
+
+def _consume_gen1_socket(config):
+    # One outbound TCP socket for the poll (worker task, one request at a time).
+    socket.consume_sockets(1, "ef_pro3em_meter")(config)
+    return config
+
+
+GEN1_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(Gen1Source),
+            cv.Required(CONF_HOST): cv.ipv4address,
+            cv.Optional(CONF_PORT, default=80): cv.port,
+            cv.Optional(CONF_UPDATE_INTERVAL, default="2s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(milliseconds=500)),
+            ),
+            cv.Optional(CONF_TIMEOUT, default="3s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(
+                    min=cv.TimePeriod(milliseconds=500), max=cv.TimePeriod(seconds=10)
+                ),
+            ),
+            cv.Inclusive(CONF_USERNAME, "gen1_auth"): _gen1_username,
+            cv.Inclusive(CONF_PASSWORD, "gen1_auth"): cv.string_strict,
+        }
+    ),
+    _consume_gen1_socket,
+)
+
+
+def _check_gen1_interval(config):
+    # Polls run start-to-start and a slow but successful poll can take up to
+    # `timeout`, so a healthy source refreshes at least every
+    # update_interval + timeout. That must stay below stale_timeout, or a slow
+    # Gen1 flaps to stale and the served power drops to 0 (see Failure policy).
+    gen1 = config.get(CONF_SHELLY_GEN1)
+    if gen1 is None:
+        return config
+    worst_ms = (
+        gen1[CONF_UPDATE_INTERVAL].total_milliseconds
+        + gen1[CONF_TIMEOUT].total_milliseconds
+    )
+    if worst_ms >= config[CONF_STALE_TIMEOUT].total_milliseconds:
+        raise cv.Invalid(
+            f"shelly_gen1 update_interval + timeout ({worst_ms} ms) must be "
+            f"shorter than stale_timeout ({config[CONF_STALE_TIMEOUT]})",
+            path=[CONF_SHELLY_GEN1, CONF_UPDATE_INTERVAL],
+        )
+    return config
 
 
 CONFIG_SCHEMA = cv.All(
@@ -64,8 +136,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_ON_STALE, default="zero"): cv.enum(
                 STALE_POLICIES, lower=True
             ),
+            cv.Exclusive(CONF_SHELLY_GEN1, "source"): GEN1_SCHEMA,
         }
     ).extend(cv.COMPONENT_SCHEMA),
+    _check_gen1_interval,
     cv.only_on_esp32,
 )
 
@@ -107,3 +181,15 @@ async def to_code(config):
     cg.add(var.set_frequency(config[CONF_FREQUENCY]))
     cg.add(var.set_stale_timeout(config[CONF_STALE_TIMEOUT]))
     cg.add(var.set_on_stale(config[CONF_ON_STALE]))
+
+    if CONF_SHELLY_GEN1 in config:
+        gen1 = config[CONF_SHELLY_GEN1]
+        cg.add_define("USE_EF_METER_GEN1")
+        src = cg.new_Pvariable(gen1[CONF_ID])
+        cg.add(src.set_host(str(gen1[CONF_HOST])))
+        cg.add(src.set_port(gen1[CONF_PORT]))
+        cg.add(src.set_update_interval(gen1[CONF_UPDATE_INTERVAL]))
+        cg.add(src.set_timeout(gen1[CONF_TIMEOUT]))
+        if CONF_USERNAME in gen1:
+            cg.add(src.set_credentials(gen1[CONF_USERNAME], gen1[CONF_PASSWORD]))
+        cg.add(var.set_source(src))

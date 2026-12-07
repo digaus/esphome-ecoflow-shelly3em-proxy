@@ -1,0 +1,109 @@
+# Virtual EcoFlow meter fed by a Shelly 3EM (Gen1): the ESP polls the Gen1's
+# HTTP GET /status and serves the values as the Shelly Pro3EM the EcoFlow app
+# onboards (BLE) and talks to (HTTP/WebSocket RPC on the LAN).
+# Set the Gen1's IP address below, or pass it on the command line:
+#   esphome -s gen1_host <ip> run ef-pro3em-meter-gen1.yaml
+substitutions:
+  gen1_host: "192.0.2.10"  # CHANGE ME: IPv4 address of your Shelly 3EM Gen1 (placeholder, RFC 5737)
+
+esphome:
+  name: ecoflow-meter-gen1
+  friendly_name: EcoFlow Virtual Meter (Gen1)
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+# Optional Home Assistant link (the node also works standalone via web_server).
+api:
+ota:
+  - platform: esphome
+
+# No baked-in WiFi credentials: the node boots into an AP + captive portal.
+wifi:
+  ap:
+    ssid: "EcoFlow-Meter Setup"
+
+captive_portal:
+
+# Port 80 belongs to the Shelly RPC server (lan_mode: proxy), so the web UI
+# moves to 8080.
+web_server:
+  version: 3
+  port: 8080
+
+# Required by ef_pro3em_proxy (not used by the virtual meter itself).
+mdns:
+
+# Real time for Shelly.GetStatus sys.time / sys.unixtime and NotifyStatus ts.
+time:
+  - platform: sntp
+    id: sntp_time
+
+esp32_ble:
+esp32_ble_server:
+  manufacturer: "Allterco"
+  model: "Pro3EM"
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+ef_pro3em_proxy:
+  id: ef_proxy
+  # Serve the Shelly RPC on the ESP's LAN IP (HTTP + WebSocket, port 80).
+  lan_mode: proxy
+
+# Presence of this block turns the proxy into a virtual meter. Do NOT add
+# `select: - platform: ef_pro3em_proxy` (rejected by config validation).
+ef_pro3em_meter:
+  id: virt_meter
+  # identity_mac: "AABBCCDDEEFF"   # default: this ESP's WiFi MAC
+  # nominal_voltage: 230.0         # V, used when a source has no voltage
+  # frequency: 50.0                # Hz; the Gen1 reports no frequency, so this is served
+  # stale_timeout: 15s             # no valid sample this long -> stale
+  # on_stale: zero                 # zero: power/current/pf -> 0 | hold: keep last values
+  shelly_gen1:
+    host: ${gen1_host}
+    # port: 80
+    # update_interval: 2s          # poll period; update_interval + timeout < stale_timeout
+    # timeout: 3s                  # whole request (connect + send + receive)
+    # Only if HTTP authentication (login) is enabled on the Gen1 (/settings/login):
+    # username: admin
+    # password: !secret gen1_password
+
+text_sensor:
+  - platform: template
+    name: "Status"
+    id: meter_status
+    update_interval: 5s
+    lambda: |-
+      return id(ef_proxy).status_short();
+  - platform: template
+    name: "Advertised Name"
+    id: meter_adv_name
+    update_interval: 5s
+    lambda: |-
+      std::string n = id(ef_proxy).advertised_name();
+      return n.empty() ? std::string("-") : n;
+  - platform: template
+    name: "Source"
+    id: meter_source
+    update_interval: 5s
+    lambda: |-
+      return std::string(id(virt_meter).source_state());
+  - platform: template
+    name: "MQTT Config"
+    id: meter_mqtt_config
+    update_interval: 5s
+    lambda: |-
+      return std::string(id(virt_meter).mqtt_configured() ? "stored" : "none");
+
+button:
+  - platform: restart
+    name: "Restart"
