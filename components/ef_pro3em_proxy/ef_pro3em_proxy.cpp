@@ -42,6 +42,9 @@ static constexpr uint32_t STARTUP_SCAN_INTERVAL_MS = 4000;
 // Observation-only poll of the real meter's MQTT.GetStatus.
 static constexpr uint32_t MQTT_STATUS_INTERVAL_MS = 60000;
 static constexpr uint32_t MQTT_REBOOT_HOLD_MS = 10000;  // no MQTT poll this long after a forwarded Shelly.Reboot
+#ifdef USE_EF_LAN_RPC
+static constexpr uint32_t NOTIFY_BACKOFF_MS = 5000;
+#endif
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -277,7 +280,12 @@ void EfPro3emProxy::notify_tick_() {
       this->notify_pending_ || this->fwd_task_ == nullptr)
     return;
   const uint32_t now = App.get_loop_component_start_time();
-  if (static_cast<int32_t>(now - this->notify_backoff_until_) < 0 || now - this->last_notify_ < this->notify_interval_)
+  if (this->notify_backoff_) {
+    if (now - this->notify_backoff_start_ < NOTIFY_BACKOFF_MS)
+      return;
+    this->notify_backoff_ = false;
+  }
+  if (now - this->last_notify_ < this->notify_interval_)
     return;
   bool subscribed = false;
   for (const auto &c : this->ws_clients_) {
@@ -309,7 +317,8 @@ void EfPro3emProxy::on_internal_result_(const std::string &resp) {
   auto result = extract_raw_value(resp, "result");
   if (!result.has_value()) {  // error envelope / meter unreachable
     ESP_LOGD(TAG, "NotifyStatus poll failed; backing off 5 s");
-    this->notify_backoff_until_ = now + 5000;
+    this->notify_backoff_ = true;
+    this->notify_backoff_start_ = now;
     return;
   }
   for (const auto &c : this->ws_clients_) {
@@ -318,7 +327,8 @@ void EfPro3emProxy::on_internal_result_(const std::string &resp) {
     auto frame = build_notify_status(*result, this->ef_id_, c.second);
     if (!frame.has_value()) {  // no "em:0" in the status
       ESP_LOGD(TAG, "NotifyStatus: no em:0 in Shelly.GetStatus; backing off 5 s");
-      this->notify_backoff_until_ = now + 5000;
+      this->notify_backoff_ = true;
+      this->notify_backoff_start_ = now;
       return;
     }
     this->rpc_server_.ws_send(c.first, std::move(*frame));

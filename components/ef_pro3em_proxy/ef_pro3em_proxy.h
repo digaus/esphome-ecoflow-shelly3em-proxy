@@ -230,7 +230,8 @@ class EfPro3emProxy : public Component {
   void on_internal_result_(const std::string &resp);
   uint32_t last_notify_{0};
   bool notify_pending_{false};
-  uint32_t notify_backoff_until_{0};
+  bool notify_backoff_{false};         // a failed poll is backing off
+  uint32_t notify_backoff_start_{0};   // when it started (wrap-safe elapsed compare)
 #endif
 
   // Real meter's MQTT state (both lan_modes): one internal MQTT.GetStatus poll in
