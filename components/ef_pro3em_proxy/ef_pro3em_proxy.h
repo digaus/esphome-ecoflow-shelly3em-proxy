@@ -56,6 +56,9 @@
 
 #include "rpc_types.h"
 #include "shelly_rpc_server.h"  // empty unless USE_EF_LAN_RPC (lan_mode: proxy)
+#ifdef USE_EF_RPC_BACKEND
+#include "rpc_backend.h"
+#endif
 
 namespace esphome::ef_pro3em_proxy {
 
@@ -118,6 +121,19 @@ class EfPro3emProxy : public Component {
   // Real meter's MQTT state from the periodic MQTT.GetStatus poll (observation only):
   // "connected" / "disconnected" / "unknown".
   const std::string &meter_mqtt_status() const { return this->meter_mqtt_; }
+#ifdef USE_EF_RPC_BACKEND
+  // Virtual-meter backend, set by the ef_pro3em_meter codegen before setup().
+  void set_backend(RpcBackend *b) { this->backend_ = b; }
+  const std::string &ef_id() const { return this->ef_id_; }    // "ecoflowpro3em-<maclower>"
+  const std::string &ef_mac() const { return this->ef_mac_; }  // 12 upper hex
+  std::string own_ip() const { return this->own_ip_(); }
+  // Complete Shelly response envelope for one request frame, built synchronously
+  // on the main loop (no BLE / FreeRTOS calls, no forwarding). Valid only while a
+  // backend is set; covers the backend methods, the four base methods
+  // (case-insensitive) and 404. Used by dispatch_() in virtual mode and by
+  // PLAN_B4's MQTT RPC path (then inject_dst() + publish).
+  std::string dispatch_sync(const std::string &req_json);
+#endif
 
  protected:
   // ---- BLE GATT framing (central -> us) ----
@@ -250,6 +266,9 @@ class EfPro3emProxy : public Component {
   bool notify_pending_{false};
   bool notify_backoff_{false};         // a failed poll is backing off
   uint32_t notify_backoff_start_{0};   // when it started (wrap-safe elapsed compare)
+#ifdef USE_EF_RPC_BACKEND
+  void virtual_notify_tick_();  // NotifyStatus from the backend's own Shelly.GetStatus
+#endif
 #endif
 
   // Real meter's MQTT state (both lan_modes): one internal MQTT.GetStatus poll in
@@ -279,6 +298,10 @@ class EfPro3emProxy : public Component {
   // instead of grabbing whichever meter happens to be found first.
   ESPPreferenceObject target_pref_;
   std::string saved_target_;
+#ifdef USE_EF_RPC_BACKEND
+  RpcBackend *backend_{nullptr};
+  bool backend_adv_applied_{false};  // identity advertised once (no target selection in virtual mode)
+#endif
 };
 
 #ifdef USE_SELECT

@@ -308,6 +308,24 @@ int main() {
     }
   }
 
+  // --- redact_string_values (MQTT pass never in logs) ---
+  {
+    const std::string f =
+        R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"user":"u","pass":"S3cret\"XYZ","server":"h:8893"}}})";
+    const std::string r = redact_string_values(f, "pass");
+    CHECK_EQ(r, std::string(R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"user":"u","pass":"***","server":"h:8893"}}})"));
+    CHECK(r.find("S3cret") == std::string::npos);
+    // every occurrence, whitespace around ':'
+    CHECK_EQ(redact_string_values(R"({"pass" : "a","x":{"pass":"b"}})", "pass"),
+             std::string(R"({"pass" : "***","x":{"pass":"***"}})"));
+    // a string VALUE equal to the key and non-string values stay untouched
+    CHECK_EQ(redact_string_values(R"({"k":"pass","pass":null})", "pass"), std::string(R"({"k":"pass","pass":null})"));
+    // unterminated string: the rest is cut, the secret does not survive
+    CHECK_EQ(redact_string_values(R"({"pass":"abc)", "pass"), std::string(R"({"pass":"***")"));
+    // no key -> unchanged
+    CHECK_EQ(redact_string_values(R"({"id":1})", "pass"), std::string(R"({"id":1})"));
+  }
+
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

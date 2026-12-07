@@ -104,12 +104,26 @@ void EfPro3emProxy::setup() {
   else
     ESP_LOGI(TAG, "Local BLE MTU preference set to 500");
 
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr) {
+    // Virtual meter: fixed identity from the backend, no forward worker (saves its 8 KB stack).
+    this->derive_ef_identity_(this->backend_->identity_mac());
+    ESP_LOGI(TAG, "RPC backend '%s': identity %s", this->backend_->backend_name(), this->ef_name_.c_str());
+  } else {
+    this->start_forward_worker_();
+  }
+#else
   this->start_forward_worker_();
+#endif
 
   // Inbound queue for transports served outside the main loop (httpd task).
   this->inbound_q_ = xQueueCreate(8, sizeof(InboundMsg *));
   if (this->inbound_q_ == nullptr)
     ESP_LOGE(TAG, "inbound RPC queue alloc failed; LAN RPC requests will be rejected");
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr)
+    return;  // no target selection in virtual mode
+#endif
 
   // Restore the persisted target selection so a reboot keeps the same meter (and
   // thus the same EcoFlow identity the user onboarded) instead of auto-picking
@@ -283,6 +297,12 @@ void EfPro3emProxy::route_response_(const RpcOrigin &origin, std::string resp) {
 // that has identified itself (sent a "src") is connected. Uses the shared forward
 // worker, so at most one poll is in flight and failures back off for 5 s.
 void EfPro3emProxy::notify_tick_() {
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr) {
+    this->virtual_notify_tick_();
+    return;
+  }
+#endif
   if (this->lan_mode_ != LanMode::PROXY || !this->rpc_server_started_ || this->ef_id_.empty() ||
       this->notify_pending_ || this->fwd_task_ == nullptr)
     return;
@@ -341,6 +361,41 @@ void EfPro3emProxy::on_internal_result_(const std::string &resp) {
     this->rpc_server_.ws_send(c.first, std::move(*frame));
   }
 }
+
+#ifdef USE_EF_RPC_BACKEND
+// Virtual meter: NotifyStatus from the backend's own Shelly.GetStatus, built
+// synchronously on the main loop (no forward worker). Same gates as notify_tick_().
+void EfPro3emProxy::virtual_notify_tick_() {
+  if (this->lan_mode_ != LanMode::PROXY || !this->rpc_server_started_ || this->ef_id_.empty())
+    return;
+  const uint32_t now = App.get_loop_component_start_time();
+  if (this->notify_backoff_) {
+    if (now - this->notify_backoff_start_ < NOTIFY_BACKOFF_MS)
+      return;
+    this->notify_backoff_ = false;
+  }
+  if (now - this->last_notify_ < this->notify_interval_)
+    return;
+  bool subscribed = false;
+  for (const auto &c : this->ws_clients_) {
+    if (!c.second.empty()) {
+      subscribed = true;
+      break;
+    }
+  }
+  if (!subscribed)
+    return;
+  this->last_notify_ = now;
+  const std::string req = "{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"Shelly.GetStatus\"}";
+  const std::string method = "Shelly.GetStatus";
+  const std::string method_lc = "shelly.getstatus";
+  const std::string id_tok = "0";
+  std::string resp;
+  if (!this->backend_->handle_rpc(RpcCall{req, method, method_lc, id_tok}, &resp))
+    resp.clear();  // no Shelly.GetStatus in the backend -> treated as a failed poll (back-off)
+  this->on_internal_result_(resp);
+}
+#endif
 #endif
 
 // Observation only (both lan_modes): poll the real meter's MQTT.GetStatus through
@@ -399,6 +454,9 @@ void EfPro3emProxy::dump_config() {
   ESP_LOGCONFIG(TAG, "  rescan interval: %u ms", (unsigned) this->rescan_interval_);
   ESP_LOGCONFIG(TAG, "  current target: %s", this->target_instance_.empty() ? "(none)" : this->target_instance_.c_str());
   ESP_LOGCONFIG(TAG, "  LAN mode: %s", this->lan_mode_ == LanMode::PROXY ? "proxy" : "direct");
+#ifdef USE_EF_RPC_BACKEND
+  ESP_LOGCONFIG(TAG, "  backend: %s", this->backend_ != nullptr ? this->backend_->backend_name() : "forward");
+#endif
 #ifdef USE_EF_LAN_RPC
   if (this->lan_mode_ == LanMode::PROXY)
     ESP_LOGCONFIG(TAG, "  Shelly RPC port: %u  web_server port: %u", this->rpc_port_, this->web_port_);
@@ -464,6 +522,18 @@ void EfPro3emProxy::loop() {
     this->service_created_ = true;
     return;  // let the stack create the characteristics before anything else
   }
+
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr) {
+    // Virtual meter: fixed identity, no mDNS discovery / target selection.
+    // apply_advertising_() itself respects a BLE pause (WiFi down).
+    if (!this->backend_adv_applied_) {
+      this->apply_advertising_();
+      this->backend_adv_applied_ = true;
+    }
+    return;
+  }
+#endif
 
   // Periodic mDNS discovery. The first scan right after boot usually returns
   // nothing (network / mDNS responder not ready yet), so poll quickly until the
@@ -552,11 +622,18 @@ void EfPro3emProxy::rewrite_real_to_ef_(std::string &s, const std::string &real_
 }
 
 void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr) {
+    // Virtual meter: the whole answer is built synchronously, nothing is forwarded.
+    this->route_response_(origin, this->dispatch_sync(req_json));
+    return;
+  }
+#endif
   std::string method = extract_method(req_json);
   std::string id_tok = extract_id_token(req_json);
   std::string method_lc = to_lower(method);
   ESP_LOGD(TAG, "RPC request method=%s", method.c_str());
-  ESP_LOGV(TAG, "  raw: %s", req_json.c_str());
+  ESP_LOGV(TAG, "  raw: %s", redact_string_values(req_json, "pass").c_str());
 
   std::string resp;
 
@@ -645,6 +722,51 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
   this->route_response_(origin, std::move(resp));
 }
 
+#ifdef USE_EF_RPC_BACKEND
+// Virtual meter: complete Shelly response for one request frame. Main loop only,
+// synchronous, no BLE / FreeRTOS calls and no forwarding, so it serves BLE, HTTP
+// and WS via dispatch_() and RPC received over MQTT (PLAN_B4: dispatch_sync ->
+// inject_dst(resp, src) -> publish to <src>/rpc). Base method names are matched
+// case-insensitively here; the forward path keeps its existing comparisons.
+std::string EfPro3emProxy::dispatch_sync(const std::string &req_json) {
+  const std::string method = extract_method(req_json);
+  const std::string id_tok = extract_id_token(req_json);
+  const std::string method_lc = to_lower(method);
+  ESP_LOGD(TAG, "RPC request method=%s", method.c_str());
+  ESP_LOGV(TAG, "  raw: %s", redact_string_values(req_json, "pass").c_str());
+
+  std::string resp;
+  if (this->backend_ == nullptr || this->ef_id_.empty()) {
+    // No backend (caller broke the contract) or no identity yet (before setup()).
+    resp = std::string("{\"id\":") + id_tok +
+           ",\"error\":{\"code\":-105,\"message\":\"no proxy target selected\"}}";
+  } else if (this->backend_->handle_rpc(RpcCall{req_json, method, method_lc, id_tok}, &resp)) {
+    ESP_LOGD(TAG, "  -> answered by the %s backend", this->backend_->backend_name());
+  } else if (method_lc == "shelly.getdeviceinfo") {
+    resp = this->local_envelope_(id_tok, this->ef_dev_info_);
+    ESP_LOGD(TAG, "  -> answered locally (EcoFlow identity)");
+  } else if (method_lc == "shelly.checkforupdate") {
+    resp = this->local_envelope_(id_tok, "{}");
+    ESP_LOGD(TAG, "  -> Shelly.CheckForUpdate answered locally (no update)");
+  } else if (method_lc == "shelly.update") {
+    resp = std::string("{\"id\":") + id_tok + ",\"src\":\"" + this->ef_id_ +
+           "\",\"error\":{\"code\":-109,\"message\":\"firmware update not supported via EcoFlow proxy\"}}";
+    ESP_LOGW(TAG, "  -> Shelly.Update BLOCKED (virtual meter)");
+  } else if (method_lc == "wifi.setconfig") {
+    // Same answer as the base; the ESP's WiFi is not touched (WiFi.GetStatus reports the real STA).
+    resp = this->local_envelope_(id_tok, "{\"restart_required\":false}");
+    ESP_LOGD(TAG, "  -> WiFi.SetConfig acknowledged (ESP WiFi untouched)");
+  } else {
+    // Virtual meter: nothing to forward to.
+    resp = std::string("{\"id\":") + id_tok + ",\"src\":\"" + this->ef_id_ +
+           "\",\"error\":{\"code\":404,\"message\":\"No handler for " + json_escape(method) + "\"}}";
+    ESP_LOGD(TAG, "  -> no handler in the %s backend (404)", this->backend_->backend_name());
+  }
+  ESP_LOGV(TAG, "  resp: %s", resp.c_str());
+  return resp;
+}
+#endif
+
 // Load a response into tx_buf_ and notify rx_ctl with its length. Main loop only.
 void EfPro3emProxy::deliver_response_(const std::string &resp) {
   this->tx_buf_ = resp;
@@ -713,6 +835,12 @@ void EfPro3emProxy::apply_advertising_() {
   if (this->ble_paused_) {
     ESP_LOGI(TAG, "Identity '%s' set, advertising paused (WiFi down)", this->ef_name_.c_str());
   } else {
+#ifdef USE_EF_RPC_BACKEND
+    if (this->backend_ != nullptr) {
+      ESP_LOGI(TAG, "Advertising as '%s' (virtual meter)", this->ef_name_.c_str());
+      return;
+    }
+#endif
     ESP_LOGI(TAG, "Advertising as '%s' (proxying %s @ %s)", this->ef_name_.c_str(), this->target_instance_.c_str(),
              this->target_ip_.c_str());
   }
@@ -783,6 +911,12 @@ uint8_t EfPro3emProxy::close_ble_clients_() {
 }
 
 std::string EfPro3emProxy::status_string() const {
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr) {
+    std::string v = "Virtual " + this->ef_name_ + " (" + this->backend_->status_detail() + ")";
+    return this->ble_paused_ ? "BLE paused (WiFi down) - " + v : v;
+  }
+#endif
   std::string s;
   if (this->target_instance_.empty()) {
     if (this->meters_.empty())
@@ -802,12 +936,22 @@ std::string EfPro3emProxy::status_string() const {
 std::string EfPro3emProxy::status_short() const {
   if (this->ble_paused_)
     return "Paused (WiFi down)";
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr)
+    return "Virtual";
+#endif
   if (!this->target_instance_.empty())
     return "Advertising";
   return this->meters_.empty() ? "Searching" : "Idle";
 }
 
 bool EfPro3emProxy::select_target(const std::string &instance) {
+#ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr) {
+    ESP_LOGW(TAG, "select_target ignored: virtual meter backend active");
+    return false;
+  }
+#endif
   auto it = this->meters_.find(instance);
   if (it == this->meters_.end()) {
     ESP_LOGW(TAG, "select_target: '%s' not in discovery list", instance.c_str());

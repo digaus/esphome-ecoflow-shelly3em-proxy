@@ -31,7 +31,7 @@ std::optional<std::string> extract_raw_value(const std::string &json, const std:
 
 // Insert "dst":"<dst_raw>" as first member of the outer object. dst_raw is the
 // JSON string CONTENT exactly as received (already escaped, e.g. from
-// extract_str) and is inserted verbatim -- no second escaping. Returns the frame
+// extract_str_raw) and is inserted verbatim -- no second escaping. Returns the frame
 // unchanged if dst_raw is empty or the frame already contains a "dst" key.
 std::string inject_dst(const std::string &frame, const std::string &dst_raw);
 
@@ -90,5 +90,10 @@ std::string build_put_user_ca(uint32_t id, const std::string &chunk, bool append
 std::optional<uint32_t> put_user_ca_len(const std::string &resp);
 // "connected" from an MQTT.GetStatus response envelope; nullopt if not true/false.
 std::optional<bool> mqtt_status_connected(const std::string &resp);
+
+// Copy of `json` with the content of every quoted-string value of `key` replaced
+// by *** (escape-aware; non-string values are left alone). For log output only,
+// e.g. redact_string_values(frame, "pass") before logging an MQTT.SetConfig.
+std::string redact_string_values(const std::string &json, const std::string &key);
 
 }  // namespace esphome::ef_pro3em_proxy

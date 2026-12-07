@@ -1,0 +1,43 @@
+#pragma once
+// Compile-time seam for an alternative RPC backend (Plan B1).
+//
+// ESPHome's generated esphome.h includes every header of a loaded component
+// directory, so forward-only builds DO compile this file. Its body is therefore
+// self-guarded (same pattern as shelly_rpc_server.h): it is empty unless
+// USE_EF_RPC_BACKEND is defined, i.e. unless the ef_pro3em_meter component is
+// in the YAML.
+
+#include "esphome/core/defines.h"
+
+#ifdef USE_EF_RPC_BACKEND
+
+#include <string>
+
+namespace esphome::ef_pro3em_proxy {
+
+// Views into dispatch_() locals; valid for the duration of the call only.
+struct RpcCall {
+  const std::string &frame;      // raw request JSON
+  const std::string &method;     // as sent
+  const std::string &method_lc;  // lower-case (Shelly method names are case-insensitive)
+  const std::string &id_tok;     // raw "id" token ("0" if absent)
+};
+
+class RpcBackend {
+ public:
+  virtual ~RpcBackend() = default;
+  // Main loop only, synchronous. true: *resp is the complete response envelope.
+  // false: the base answers (Shelly.GetDeviceInfo, Shelly.CheckForUpdate,
+  // Shelly.Update, WiFi.SetConfig) or, with no local answer, replies 404.
+  // Must not call BLE / FreeRTOS APIs: EfPro3emProxy::dispatch_sync() (and with it
+  // PLAN_B4's MQTT RPC path) relies on handle_rpc being plain synchronous code.
+  virtual bool handle_rpc(const RpcCall &call, std::string *resp) = 0;
+  // 12 upper-hex MAC of the impersonated identity; read once in EfPro3emProxy::setup().
+  virtual std::string identity_mac() = 0;
+  virtual const char *backend_name() const = 0;
+  virtual std::string status_detail() const { return ""; }
+};
+
+}  // namespace esphome::ef_pro3em_proxy
+
+#endif  // USE_EF_RPC_BACKEND
