@@ -210,11 +210,53 @@ disabled. If that matters, enable authentication on the real meter (the proxy
 does not authenticate, so forwarded calls are then rejected by the meter, over
 BLE as well) or keep `lan_mode: direct`.
 
+## Virtual meter (`ef_pro3em_meter`, preview)
+
+Instead of forwarding to a real Shelly, the ESP can **be** the meter: add the
+`ef_pro3em_meter:` block (see `ef-pro3em-meter.yaml`). The ESP then answers the
+EcoFlow app (BLE) and LAN clients (HTTP/WebSocket, `lan_mode: proxy`) from its
+own `em:0` / `emdata:0` values. No mDNS discovery, no target select, no
+forwarding.
+
+**Status:** core only. There is no real data source yet: the example feeds a
+fixed test sample from a lambda (`id(virt_meter).publish_sample(...)`, behind
+the "Test Feed" switch). Data sources (Shelly 3EM Gen1, Home Assistant sensors)
+and an MQTT connection to the EcoFlow cloud are planned.
+
+**EcoFlow onboarding cannot complete yet:** the app stores the MQTT credentials
+via `MQTT.SetConfig` (they are persisted on the ESP), but `MQTT.GetStatus`
+reports `connected:false` until the MQTT client exists.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `identity_mac` | ESP WiFi MAC | 12 hex digits; the meter appears as `EcoFlowPro3EM-<MAC>` / `ecoflowpro3em-<mac>` |
+| `nominal_voltage` | `230.0` | V, used when the source has no voltage (current = \|P\| / V) |
+| `frequency` | `50.0` | Hz, used when the source has no frequency |
+| `stale_timeout` | `15s` | no valid sample for this long → stale (allowed: 5s – 24h) |
+| `on_stale` | `zero` | `zero`: power, current and power factor go to 0 (voltage/frequency kept); `hold`: keep the last values. Energy counters are always held |
+
+Behaviour differences to the forwarding proxy:
+- `WiFi.GetStatus` / `WiFi.Scan` report the ESP's real WiFi (no scan: only the connected AP).
+- `Shelly.Reboot` is acknowledged but **ignored**.
+- `BLE.SetConfig` / `Sys.SetConfig` are acknowledged without effect.
+- `EMData.GetStatus` returns an error until the source delivers energy counters.
+- Methods the virtual meter does not implement (e.g. `Script.*`, `Shelly.GetConfig`) answer `404`.
+- `select: - platform: ef_pro3em_proxy` is rejected by config validation.
+- The identity is the ESP's own MAC: a setup onboarded in forwarding mode must be re-onboarded in the app.
+
+**Security:** the MQTT password from `MQTT.SetConfig` is stored unencrypted in
+the ESP's flash (NVS) and is never logged or returned by `MQTT.GetConfig`. Like
+the LAN RPC in general, `MQTT.SetConfig` has no authentication: any client on
+your LAN can overwrite the stored credentials.
+
 ## Repository layout
 
 ```
 components/ef_pro3em_proxy/   the external component (Python config + C++)
-ef-pro3em-proxy.yaml          complete example / reference config
+components/ef_pro3em_meter/   virtual meter backend (preview)
+ef-pro3em-proxy.yaml          complete example / reference config (forwarding proxy)
+ef-pro3em-meter.yaml          example config for the virtual meter
+tests/host/                   host-side unit tests (plain C++, no framework)
 ```
 
 ## Roadmap / Enhancement ideas
