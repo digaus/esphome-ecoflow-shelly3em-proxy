@@ -3,6 +3,7 @@
 #include "em_model.h"
 #include "rpc_util.h"
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,11 @@ int main() {
     CHECK(!ok);
     json_unescape("trailing\\", &ok);
     CHECK(!ok);
+    // U+0000 would make the in-RAM value differ from the NUL-terminated stored one
+    CHECK_EQ(json_unescape(R"(ab\u0000cd)", &ok), std::string(""));
+    CHECK(!ok);
+    json_unescape(R"(\u0001)", &ok);
+    CHECK(ok);
   }
 
   // --- mqtt_setconfig_full ---
@@ -98,6 +104,44 @@ int main() {
     CHECK_EQ(err, std::string("Invalid argument 'config.enable'"));
     CHECK(parse_mqtt_setconfig(R"({"id":1,"params":{"config":{"server":5}}})", &c, &err) == -103);
     CHECK_EQ(c.server, std::string("keep"));
+  }
+  // --- mqtt_setconfig_nul_rejected: \u0000 -> -103, *inout untouched ---
+  {
+    MqttConfig c;
+    c.pass = "keep";
+    std::string err;
+    CHECK(parse_mqtt_setconfig(R"({"id":1,"params":{"config":{"pass":"ab\u0000cd"}}})", &c, &err) == -103);
+    CHECK_EQ(err, std::string("Invalid argument 'config.pass'"));
+    CHECK_EQ(c.pass, std::string("keep"));
+  }
+  // --- mqtt_setconfig_whitespace: around ':' , values and ',' ---
+  {
+    MqttConfig c;
+    std::string err;
+    CHECK(parse_mqtt_setconfig(R"({"id":1,"params":{"config":{ "enable" : true , "server" : "h:1" , "rpc_ntf" :false }}})",
+                               &c, &err) == 0);
+    CHECK(c.enable);
+    CHECK(!c.rpc_ntf);
+    CHECK_EQ(c.server, std::string("h:1"));
+  }
+  // --- mqtt_setconfig_empty_config: 0, nothing changes ---
+  {
+    MqttConfig c;
+    std::string err;
+    CHECK(parse_mqtt_setconfig(SETCONFIG, &c, &err) == 0);
+    const std::string before = mqtt_config_json(c);
+    CHECK(parse_mqtt_setconfig(R"({"id":1,"params":{"config":{}}})", &c, &err) == 0);
+    CHECK_EQ(mqtt_config_json(c), before);
+    CHECK_EQ(c.pass, std::string("S3cretXYZ"));
+  }
+  // --- mqtt_setconfig_value_equal_to_key: "user":"pass" sets user, not pass ---
+  {
+    MqttConfig c;
+    c.pass = "keep";
+    std::string err;
+    CHECK(parse_mqtt_setconfig(R"({"id":1,"params":{"config":{"user":"pass"}}})", &c, &err) == 0);
+    CHECK_EQ(c.user, std::string("pass"));
+    CHECK_EQ(c.pass, std::string("keep"));
   }
   // --- mqtt_setconfig_unescapes_pass ---
   {
@@ -164,6 +208,19 @@ int main() {
     c.topic_prefix = std::string(128, 't');  // does not fit (max 127)
     CHECK(!mqtt_to_pref(c, "AABBCCDDEEFF", &p));
   }
+  // --- mqtt_from_pref_unterminated_slot: a full slot without NUL is read bounded ---
+  {
+    MqttPref p{};
+    p.version = MQTT_PREF_VERSION;
+    std::memset(p.pass, 'x', sizeof(p.pass));
+    std::memset(p.identity_mac, 'A', sizeof(p.identity_mac));
+    MqttConfig r;
+    std::string mac;
+    CHECK(mqtt_from_pref(p, &r, &mac));
+    CHECK_EQ(r.pass, std::string(64, 'x'));
+    CHECK_EQ(mac, std::string(13, 'A'));
+    CHECK_EQ(r.topic_prefix, std::string(""));
+  }
 
   // --- WiFi ---
   {
@@ -178,6 +235,32 @@ int main() {
     CHECK_EQ(wifi_scan_json(true, "Home", 6, -64, "b4:fb:e4:47:c5:0e"),
              std::string(R"({"results":[{"ssid":"Home","bssid":"b4:fb:e4:47:c5:0e","auth":3,"channel":6,"rssi":-64}]})"));
     CHECK_EQ(wifi_scan_json(false, "", 0, 0, ""), std::string(R"({"results":[]})"));
+    // backslash and control char are escaped
+    CHECK_EQ(extract_raw_value(wifi_status_json(true, "1.2.3.4", "a\\b\x01", 1, -1, "x"), "ssid").value_or("<none>"),
+             std::string(R"("a\\b\u0001")"));
+    // non-UTF-8 SSID bytes become U+FFFD (EF BF BD), valid UTF-8 is kept
+    CHECK_EQ(extract_raw_value(wifi_status_json(true, "1.2.3.4", "Caf\xE9", 1, -1, "x"), "ssid").value_or("<none>"),
+             std::string("\"Caf\xEF\xBF\xBD\""));
+    CHECK_EQ(extract_raw_value(wifi_scan_json(true, "Caf\xE9", 1, -1, "x"), "ssid").value_or("<none>"),
+             std::string("\"Caf\xEF\xBF\xBD\""));
+    CHECK_EQ(extract_raw_value(wifi_status_json(true, "1.2.3.4", "Caf\xC3\xA9", 1, -1, "x"), "ssid").value_or("<none>"),
+             std::string("\"Caf\xC3\xA9\""));
+  }
+  // --- sanitize_utf8 ---
+  {
+    const std::string R = "\xEF\xBF\xBD";
+    CHECK_EQ(sanitize_utf8("plain"), std::string("plain"));
+    CHECK_EQ(sanitize_utf8(""), std::string(""));
+    CHECK_EQ(sanitize_utf8("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"), std::string("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"));
+    CHECK_EQ(sanitize_utf8("ab\xC3"), "ab" + R);                    // truncated 2-byte sequence at the end
+    CHECK_EQ(sanitize_utf8("\xC3x"), R + "x");                      // lead byte without continuation
+    CHECK_EQ(sanitize_utf8("\xE2\x82x"), R + R + "x");              // truncated 3-byte sequence
+    CHECK_EQ(sanitize_utf8("\x80"), R);                             // stray continuation byte
+    CHECK_EQ(sanitize_utf8("\xC0\x80"), R + R);                     // overlong NUL
+    CHECK_EQ(sanitize_utf8("\xE0\x80\xAF"), R + R + R);             // overlong '/'
+    CHECK_EQ(sanitize_utf8("\xED\xA0\x80"), R + R + R);             // UTF-16 surrogate
+    CHECK_EQ(sanitize_utf8("\xF4\x90\x80\x80"), R + R + R + R);     // > U+10FFFF
+    CHECK_EQ(sanitize_utf8("\xFF"), R);
   }
 
   // --- Shelly.GetStatus composite ---
@@ -234,6 +317,9 @@ int main() {
   CHECK(em_id_param(R"({"id":5,"method":"EM.GetStatus","params":{"id":"0"}})") == -1);
   CHECK(em_id_param(R"({"id":5,"method":"EM.GetStatus","params":{"id":-1}})") == -1);
   CHECK(em_id_param(R"({"id":5,"method":"EM.GetStatus","params":7})") == -1);
+  CHECK(em_id_param(R"({"id":5,"method":"EM.GetStatus","params":{"id": 2 }})") == 2);
+  CHECK(em_id_param(R"({"id":5,"method":"EM.GetStatus","params":{"id":123456789}})") == 123456789);
+  CHECK(em_id_param(R"({"id":5,"method":"EM.GetStatus","params":{"id":1234567890}})") == -1);
 
   // --- list_methods_json ---
   CHECK_EQ(list_methods_json({"EM.GetStatus", "Shelly.GetStatus"}),

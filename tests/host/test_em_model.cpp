@@ -264,6 +264,59 @@ int main() {
     CHECK_EQ(fmt_num(n.ph[2].freq, 1), std::string("50.0"));
   }
 
+  // stale_zero_nan_voltage_in_last -> nominal
+  {
+    EmOut last;
+    last.ph[1].voltage = NAN;
+    last.ph[1].freq = INFINITY;
+    EmOut z = stale_zero(last, opts);
+    CHECK_EQ(fmt_num(z.ph[1].voltage, 1), std::string("230.0"));
+    CHECK_EQ(fmt_num(z.ph[1].freq, 1), std::string("50.0"));
+  }
+
+  // derive_phase_infinite_inputs: +-inf behaves like NaN (power 0 W, voltage/freq nominal,
+  // current/pf derived)
+  {
+    PhaseIn in;
+    in.power = INFINITY;
+    PhaseOut o = derive_phase(in, opts);
+    CHECK_EQ(fmt_num(o.act_power, 1), std::string("0.0"));
+    CHECK_EQ(fmt_num(o.pf, 2), std::string("0.00"));
+    in.power = -INFINITY;
+    CHECK_EQ(fmt_num(derive_phase(in, opts).act_power, 1), std::string("0.0"));
+    PhaseIn in2;
+    in2.power = 460.0f;
+    in2.voltage = INFINITY;
+    in2.current = -INFINITY;
+    in2.pf = INFINITY;
+    in2.freq = -INFINITY;
+    PhaseOut o2 = derive_phase(in2, opts);
+    CHECK_EQ(fmt_num(o2.voltage, 1), std::string("230.0"));
+    CHECK_EQ(fmt_num(o2.current, 3), std::string("2.000"));
+    CHECK_EQ(fmt_num(o2.aprt_power, 1), std::string("460.0"));
+    CHECK_EQ(fmt_num(o2.pf, 2), std::string("1.00"));
+    CHECK_EQ(fmt_num(o2.freq, 1), std::string("50.0"));
+    in2.voltage = -INFINITY;
+    in2.current = INFINITY;
+    in2.pf = -INFINITY;
+    in2.freq = INFINITY;
+    PhaseOut o3 = derive_phase(in2, opts);
+    CHECK_EQ(fmt_num(o3.voltage, 1), std::string("230.0"));
+    CHECK_EQ(fmt_num(o3.current, 3), std::string("2.000"));
+    CHECK_EQ(fmt_num(o3.pf, 2), std::string("1.00"));
+    CHECK_EQ(fmt_num(o3.freq, 1), std::string("50.0"));
+  }
+
+  // fmt_num_truncation_is_null: a value whose text does not fit the buffer is null, never a
+  // silently cut number; the float range still fits
+  {
+    CHECK_EQ(fmt_num(1e60, 2), std::string("null"));
+    CHECK_EQ(fmt_num(-1e60, 2), std::string("null"));
+    CHECK(fmt_num(3.4e38, 3) != "null");
+    CHECK(fmt_num(-3.4e38, 3) != "null");
+    CHECK(fmt_num(-3.4e38, 3).size() == 44);
+  }
+
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

@@ -15,7 +15,8 @@
 
 namespace esphome::ef_pro3em_proxy {
 
-// Views into dispatch_() locals; valid for the duration of the call only.
+// Views into the caller's locals (dispatch_sync(), virtual_notify_tick_()); valid
+// for the duration of handle_rpc() only.
 struct RpcCall {
   const std::string &frame;      // raw request JSON
   const std::string &method;     // as sent
@@ -33,6 +34,8 @@ class RpcBackend {
   // PLAN_B4's MQTT RPC path) relies on handle_rpc being plain synchronous code.
   virtual bool handle_rpc(const RpcCall &call, std::string *resp) = 0;
   // 12 upper-hex MAC of the impersonated identity; read once in EfPro3emProxy::setup().
+  // Normalised there (':'/'-' and lower case accepted); anything that is not 12 hex
+  // digits is logged as an error and replaced by the ESP's own MAC.
   virtual std::string identity_mac() = 0;
   virtual const char *backend_name() const = 0;
   virtual std::string status_detail() const { return ""; }

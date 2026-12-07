@@ -1,5 +1,6 @@
 // Host-side tests for rpc_util. Build + run: see Verification V1.
 #include "rpc_util.h"
+#include "log_redact.h"
 #include <cstdio>
 #include <functional>
 #include <string>
@@ -318,13 +319,49 @@ int main() {
     // every occurrence, whitespace around ':'
     CHECK_EQ(redact_string_values(R"({"pass" : "a","x":{"pass":"b"}})", "pass"),
              std::string(R"({"pass" : "***","x":{"pass":"***"}})"));
-    // a string VALUE equal to the key and non-string values stay untouched
+    // a string VALUE equal to the key, null / true / false and objects stay untouched
     CHECK_EQ(redact_string_values(R"({"k":"pass","pass":null})", "pass"), std::string(R"({"k":"pass","pass":null})"));
+    CHECK_EQ(redact_string_values(R"({"pass":true,"x":{"pass":false},"y":{"pass":{"a":1}}})", "pass"),
+             std::string(R"({"pass":true,"x":{"pass":false},"y":{"pass":{"a":1}}})"));
+    // non-string scalars (numbers) are redacted as well
+    CHECK_EQ(redact_string_values(R"({"pass":123456,"n":1})", "pass"), std::string(R"({"pass":"***","n":1})"));
+    CHECK_EQ(redact_string_values(R"({"pass" : -1.5e3})", "pass"), std::string(R"({"pass" : "***"})"));
+    CHECK_EQ(redact_string_values(R"({"pass":42)", "pass"), std::string(R"({"pass":"***")"));
     // unterminated string: the rest is cut, the secret does not survive
     CHECK_EQ(redact_string_values(R"({"pass":"abc)", "pass"), std::string(R"({"pass":"***")"));
     // no key -> unchanged
     CHECK_EQ(redact_string_values(R"({"id":1})", "pass"), std::string(R"({"id":1})"));
   }
+
+  // --- redact_frame_for_log (credentials never in the VERBOSE raw log) ---
+  {
+    // Shelly.SetAuth: ha1 (password-equivalent digest) and pass
+    CHECK_EQ(redact_frame_for_log(R"({"id":1,"method":"Shelly.SetAuth","params":{"user":"admin","realm":"r","ha1":"abcdef"}})",
+                                  "shelly.setauth"),
+             std::string(R"({"id":1,"method":"Shelly.SetAuth","params":{"user":"admin","realm":"r","ha1":"***"}})"));
+    CHECK_EQ(redact_frame_for_log(R"({"params":{"config":{"pass":"x","ha1":null}}})", "mqtt.setconfig"),
+             std::string(R"({"params":{"config":{"pass":"***","ha1":null}}})"));
+    // key uploads: data redacted
+    CHECK_EQ(redact_frame_for_log(R"({"id":2,"method":"Shelly.PutTLSClientKey","params":{"data":"-----BEGIN","append":false}})",
+                                  "shelly.puttlsclientkey"),
+             std::string(R"({"id":2,"method":"Shelly.PutTLSClientKey","params":{"data":"***","append":false}})"));
+    CHECK_EQ(redact_frame_for_log(R"({"params":{"data":"PEM"}})", "shelly.putuserca"),
+             std::string(R"({"params":{"data":"***"}})"));
+    // other methods keep "data" (e.g. a certificate or a script chunk)
+    CHECK_EQ(redact_frame_for_log(R"({"params":{"data":"PEM"}})", "shelly.puttlsclientcert"),
+             std::string(R"({"params":{"data":"PEM"}})"));
+    CHECK_EQ(redact_frame_for_log(R"({"params":{"data":"x"}})", "script.putcode"), std::string(R"({"params":{"data":"x"}})"));
+  }
+
+  // --- normalize_mac12 ---
+  CHECK_EQ(normalize_mac12("AABBCCDDEEFF"), std::string("AABBCCDDEEFF"));
+  CHECK_EQ(normalize_mac12("aa:bb:cc:dd:ee:0f"), std::string("AABBCCDDEE0F"));
+  CHECK_EQ(normalize_mac12("aa-bb-cc-dd-ee-ff"), std::string("AABBCCDDEEFF"));
+  CHECK_EQ(normalize_mac12(""), std::string(""));
+  CHECK_EQ(normalize_mac12("AABBCCDDEEF"), std::string(""));     // 11 digits
+  CHECK_EQ(normalize_mac12("AABBCCDDEEFF0"), std::string(""));   // 13 digits
+  CHECK_EQ(normalize_mac12("AABBCCDDEEFG"), std::string(""));    // non-hex
+  CHECK_EQ(normalize_mac12("AA BB CC DD EE FF"), std::string(""));
 
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");

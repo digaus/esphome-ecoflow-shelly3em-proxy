@@ -37,7 +37,8 @@ struct MqttPref {
 
 // Decoded content of a JSON string (without the surrounding quotes). Handles
 // \" \\ \/ \b \f \n \r \t and \uXXXX (BMP, encoded as UTF-8). *ok = false on
-// a malformed escape or a surrogate.
+// a malformed escape, a surrogate or \u0000 (a NUL would make the in-RAM value
+// differ from the NUL-terminated MqttPref slot).
 std::string json_unescape(const std::string &content, bool *ok);
 
 // Merge params.config of an MQTT.SetConfig frame into *inout. Keys absent from
@@ -55,6 +56,11 @@ bool mqtt_from_pref(const MqttPref &p, MqttConfig *out, std::string *identity_ma
 
 // "b4:fb:e4:47:c5:0e" (lower-case, as in the captured WiFi status).
 std::string format_bssid(const uint8_t *bssid6);
+// Copy of `s` where every byte that is not part of a valid UTF-8 sequence
+// (stray continuation, truncated/overlong sequence, surrogate, > U+10FFFF) is
+// replaced by U+FFFD. Applied to SSIDs (arbitrary bytes) before JSON escaping.
+std::string sanitize_utf8(const std::string &s);
+// WiFi.GetStatus / WiFi.Scan: the SSID goes through sanitize_utf8().
 // WiFi.GetStatus result. Connected: {"sta_ip":..,"status":"got ip","ssid":..,"channel":..,
 // "rssi":..,"bssid":..,"sta_ip6":null}; else {"sta_ip":null,"status":"disconnected",
 // "ssid":null,"channel":0,"rssi":0,"bssid":null,"sta_ip6":null}.

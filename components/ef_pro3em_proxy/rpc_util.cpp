@@ -144,27 +144,6 @@ std::optional<std::string> extract_raw_value(const std::string &json, const std:
   return std::nullopt;
 }
 
-std::string redact_string_values(const std::string &json, const std::string &key) {
-  const std::string k = "\"" + key + "\"";
-  std::string out = json;
-  size_t p = 0;
-  while ((p = out.find(k, p)) != NPOS) {
-    size_t c = skip_ws(out, p + k.size());
-    p += k.size();
-    if (c >= out.size() || out[c] != ':')
-      continue;  // a string value equal to the key, not a key
-    size_t v = skip_ws(out, c + 1);
-    if (v >= out.size() || out[v] != '"')
-      continue;  // not a string value
-    size_t e = value_end(out, v);
-    if (e == NPOS)
-      return out.substr(0, v) + "\"***\"";  // unterminated: cut the rest
-    out.replace(v, e - v, "\"***\"");
-    p = v + 5;
-  }
-  return out;
-}
-
 std::string extract_str_raw(const std::string &json, const std::string &key) {
   auto v = extract_raw_value(json, key);
   if (!v || v->size() < 2 || v->front() != '"' || v->back() != '"')

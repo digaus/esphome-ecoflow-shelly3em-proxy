@@ -1,5 +1,6 @@
 #include "ef_pro3em_proxy.h"
 #include "rpc_util.h"
+#include "log_redact.h"
 #include "ecoflow_ca.h"
 
 #ifdef USE_ESP32
@@ -107,7 +108,20 @@ void EfPro3emProxy::setup() {
 #ifdef USE_EF_RPC_BACKEND
   if (this->backend_ != nullptr) {
     // Virtual meter: fixed identity from the backend, no forward worker (saves its 8 KB stack).
-    this->derive_ef_identity_(this->backend_->identity_mac());
+    // derive_ef_identity_() needs exactly 12 hex digits; anything else falls back to the ESP MAC.
+    std::string mac = normalize_mac12(this->backend_->identity_mac());
+    if (mac.empty()) {
+      char esp_mac[MAC_ADDRESS_BUFFER_SIZE];
+      get_mac_address_into_buffer(esp_mac);
+      mac = normalize_mac12(esp_mac);
+      ESP_LOGE(TAG, "RPC backend '%s': invalid identity_mac, falling back to the ESP MAC %s",
+               this->backend_->backend_name(), mac.c_str());
+      if (mac.empty()) {
+        this->mark_failed();
+        return;
+      }
+    }
+    this->derive_ef_identity_(mac);
     ESP_LOGI(TAG, "RPC backend '%s': identity %s", this->backend_->backend_name(), this->ef_name_.c_str());
   } else {
     this->start_forward_worker_();
@@ -633,7 +647,7 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
   std::string id_tok = extract_id_token(req_json);
   std::string method_lc = to_lower(method);
   ESP_LOGD(TAG, "RPC request method=%s", method.c_str());
-  ESP_LOGV(TAG, "  raw: %s", redact_string_values(req_json, "pass").c_str());
+  ESP_LOGV(TAG, "  raw: %s", redact_frame_for_log(req_json, method_lc).c_str());
 
   std::string resp;
 
@@ -733,7 +747,7 @@ std::string EfPro3emProxy::dispatch_sync(const std::string &req_json) {
   const std::string id_tok = extract_id_token(req_json);
   const std::string method_lc = to_lower(method);
   ESP_LOGD(TAG, "RPC request method=%s", method.c_str());
-  ESP_LOGV(TAG, "  raw: %s", redact_string_values(req_json, "pass").c_str());
+  ESP_LOGV(TAG, "  raw: %s", redact_frame_for_log(req_json, method_lc).c_str());
 
   std::string resp;
   if (this->backend_ == nullptr || this->ef_id_.empty()) {

@@ -76,7 +76,7 @@ std::string json_unescape(const std::string &s, bool *ok) {
             return "";
           }
         }
-        if (cp >= 0xD800 && cp <= 0xDFFF) {
+        if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) {  // NUL: the stored slot is NUL-terminated
           *ok = false;
           return "";
         }
@@ -224,12 +224,57 @@ std::string format_bssid(const uint8_t *b) {
   return buf;
 }
 
+std::string sanitize_utf8(const std::string &s) {
+  static const char REPL[] = "\xEF\xBF\xBD";  // U+FFFD
+  std::string o;
+  o.reserve(s.size());
+  size_t i = 0;
+  while (i < s.size()) {
+    const unsigned char c = s[i];
+    if (c < 0x80) {
+      o += static_cast<char>(c);
+      i++;
+      continue;
+    }
+    size_t n = 0;                       // continuation bytes
+    unsigned char lo = 0x80, hi = 0xBF;  // allowed range of the FIRST continuation byte
+    if (c >= 0xC2 && c <= 0xDF) {
+      n = 1;
+    } else if (c == 0xE0) {
+      n = 2, lo = 0xA0;  // no overlong
+    } else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) {
+      n = 2;
+    } else if (c == 0xED) {
+      n = 2, hi = 0x9F;  // no surrogates
+    } else if (c == 0xF0) {
+      n = 3, lo = 0x90;  // no overlong
+    } else if (c >= 0xF1 && c <= 0xF3) {
+      n = 3;
+    } else if (c == 0xF4) {
+      n = 3, hi = 0x8F;  // <= U+10FFFF
+    }
+    bool good = n > 0 && i + n < s.size();
+    for (size_t k = 1; good && k <= n; k++) {
+      const unsigned char b = s[i + k];
+      good = k == 1 ? (b >= lo && b <= hi) : (b >= 0x80 && b <= 0xBF);
+    }
+    if (good) {
+      o.append(s, i, n + 1);
+      i += n + 1;
+    } else {
+      o += REPL;
+      i++;
+    }
+  }
+  return o;
+}
+
 std::string wifi_status_json(bool connected, const std::string &ip, const std::string &ssid, int channel, int rssi,
                              const std::string &bssid) {
   if (!connected)
     return "{\"sta_ip\":null,\"status\":\"disconnected\",\"ssid\":null,\"channel\":0,\"rssi\":0,\"bssid\":null,"
            "\"sta_ip6\":null}";
-  return "{\"sta_ip\":" + quoted_or_null(ip) + ",\"status\":\"got ip\",\"ssid\":" + quoted_or_null(ssid) +
+  return "{\"sta_ip\":" + quoted_or_null(ip) + ",\"status\":\"got ip\",\"ssid\":" + quoted_or_null(sanitize_utf8(ssid)) +
          ",\"channel\":" + std::to_string(channel) + ",\"rssi\":" + std::to_string(rssi) +
          ",\"bssid\":" + quoted_or_null(bssid) + ",\"sta_ip6\":null}";
 }
@@ -237,7 +282,7 @@ std::string wifi_status_json(bool connected, const std::string &ip, const std::s
 std::string wifi_scan_json(bool connected, const std::string &ssid, int channel, int rssi, const std::string &bssid) {
   if (!connected)
     return "{\"results\":[]}";
-  return "{\"results\":[{\"ssid\":" + quoted_or_null(ssid) + ",\"bssid\":" + quoted_or_null(bssid) +
+  return "{\"results\":[{\"ssid\":" + quoted_or_null(sanitize_utf8(ssid)) + ",\"bssid\":" + quoted_or_null(bssid) +
          ",\"auth\":3,\"channel\":" + std::to_string(channel) + ",\"rssi\":" + std::to_string(rssi) + "}]}";
 }
 

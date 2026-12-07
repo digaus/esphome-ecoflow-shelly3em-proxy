@@ -56,7 +56,8 @@ EmDataOut derive_emdata(const SampleIn &in);
 // voltage and frequency kept when finite and > 0, else nominal/frequency.
 EmOut stale_zero(const EmOut &last, const DeriveOpts &o);
 
-// "%.*f"; non-finite -> "null"; a value that rounds to zero never gets a '-'.
+// "%.*f"; non-finite or too long for the 48-byte buffer (|v| far beyond the
+// float range) -> "null"; a value that rounds to zero never gets a '-'.
 std::string fmt_num(double v, int decimals);
 // EM.GetStatus result / Shelly.GetStatus "em:0" (24 keys, capture order).
 std::string em_status_json(const EmOut &e);

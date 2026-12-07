@@ -64,7 +64,9 @@ std::string fmt_num(double v, int decimals) {
   if (!std::isfinite(v))
     return "null";
   char buf[48];
-  std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+  const int n = std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+  if (n < 0 || n >= (int) sizeof(buf))
+    return "null";  // would be truncated -> a wrong number; out of any physical range anyway
   std::string s = buf;
   if (s[0] == '-' && s.find_first_not_of("-0.") == std::string::npos)
     s.erase(0, 1);  // "-0.0" -> "0.0"

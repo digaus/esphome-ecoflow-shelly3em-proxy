@@ -128,10 +128,14 @@ class EfPro3emProxy : public Component {
   const std::string &ef_mac() const { return this->ef_mac_; }  // 12 upper hex
   std::string own_ip() const { return this->own_ip_(); }
   // Complete Shelly response envelope for one request frame, built synchronously
-  // on the main loop (no BLE / FreeRTOS calls, no forwarding). Valid only while a
-  // backend is set; covers the backend methods, the four base methods
-  // (case-insensitive) and 404. Used by dispatch_() in virtual mode and by
-  // PLAN_B4's MQTT RPC path (then inject_dst() + publish).
+  // (no BLE / FreeRTOS calls, no forwarding). Valid only while a backend is set;
+  // covers the backend methods, the four base methods (case-insensitive) and 404.
+  // Used by dispatch_() in virtual mode and by PLAN_B4's MQTT RPC path (then
+  // inject_dst() + publish).
+  // PRECONDITION: MUST be called from the main loop task only (not thread-safe:
+  // reads ef_id_ / ef_dev_info_ and backend state without locking). Callers in
+  // other tasks (e.g. an esp-mqtt event handler) must hand the frame to loop()
+  // first (queue) and call this there.
   std::string dispatch_sync(const std::string &req_json);
 #endif
 

@@ -91,9 +91,4 @@ std::optional<uint32_t> put_user_ca_len(const std::string &resp);
 // "connected" from an MQTT.GetStatus response envelope; nullopt if not true/false.
 std::optional<bool> mqtt_status_connected(const std::string &resp);
 
-// Copy of `json` with the content of every quoted-string value of `key` replaced
-// by *** (escape-aware; non-string values are left alone). For log output only,
-// e.g. redact_string_values(frame, "pass") before logging an MQTT.SetConfig.
-std::string redact_string_values(const std::string &json, const std::string &key);
-
 }  // namespace esphome::ef_pro3em_proxy
