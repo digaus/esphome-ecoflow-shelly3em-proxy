@@ -1,0 +1,107 @@
+#include "em_model.h"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace esphome::ef_pro3em_meter {
+
+PhaseOut derive_phase(const PhaseIn &in, const DeriveOpts &o) {
+  PhaseOut out;
+  const float p = std::isfinite(in.power) ? in.power : 0.0f;
+  const float abs_p = std::fabs(p);
+  out.act_power = p;
+  // Non-finite or <= 0 counts as missing (same rule as stale_zero()).
+  out.voltage = (std::isfinite(in.voltage) && in.voltage > 0.0f) ? in.voltage : o.nominal_voltage;
+  if (std::isfinite(in.current))
+    out.current = std::fabs(in.current);
+  else
+    out.current = out.voltage > 0.0f ? abs_p / out.voltage : 0.0f;
+  out.aprt_power = out.voltage * out.current;
+  if (std::isfinite(in.pf))
+    out.pf = std::min(1.0f, std::fabs(in.pf));
+  else
+    out.pf = out.aprt_power > 0.0f ? std::min(1.0f, abs_p / out.aprt_power) : 0.0f;
+  out.freq = (std::isfinite(in.freq) && in.freq > 0.0f) ? in.freq : o.frequency;
+  return out;
+}
+
+EmOut derive_em(const SampleIn &in, const DeriveOpts &o) {
+  EmOut e;
+  for (int i = 0; i < 3; i++) {
+    e.ph[i] = derive_phase(in.ph[i], o);
+    e.total_act_power += e.ph[i].act_power;
+    e.total_aprt_power += e.ph[i].aprt_power;
+    e.total_current += e.ph[i].current;
+  }
+  return e;
+}
+
+EmDataOut derive_emdata(const SampleIn &in) {
+  EmDataOut d;
+  for (int i = 0; i < 3; i++) {
+    if (!std::isfinite(in.en[i].act))
+      return EmDataOut{};
+    d.act[i] = in.en[i].act;
+    d.ret[i] = std::isfinite(in.en[i].act_ret) ? in.en[i].act_ret : 0.0;
+    d.total_act += d.act[i];
+    d.total_act_ret += d.ret[i];
+  }
+  d.valid = true;
+  return d;
+}
+
+EmOut stale_zero(const EmOut &last, const DeriveOpts &o) {
+  EmOut e;
+  for (int i = 0; i < 3; i++) {
+    const PhaseOut &l = last.ph[i];
+    e.ph[i].voltage = (std::isfinite(l.voltage) && l.voltage > 0.0f) ? l.voltage : o.nominal_voltage;
+    e.ph[i].freq = (std::isfinite(l.freq) && l.freq > 0.0f) ? l.freq : o.frequency;
+  }
+  return e;
+}
+
+std::string fmt_num(double v, int decimals) {
+  if (!std::isfinite(v))
+    return "null";
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+  std::string s = buf;
+  if (s[0] == '-' && s.find_first_not_of("-0.") == std::string::npos)
+    s.erase(0, 1);  // "-0.0" -> "0.0"
+  return s;
+}
+
+std::string em_status_json(const EmOut &e) {
+  static const char *const P[3] = {"a", "b", "c"};
+  std::string s = "{\"id\":0";
+  for (int i = 0; i < 3; i++) {
+    const PhaseOut &p = e.ph[i];
+    const std::string x = std::string(",\"") + P[i] + "_";
+    s += x + "current\":" + fmt_num(p.current, 3);
+    s += x + "voltage\":" + fmt_num(p.voltage, 1);
+    s += x + "act_power\":" + fmt_num(p.act_power, 1);
+    s += x + "aprt_power\":" + fmt_num(p.aprt_power, 1);
+    s += x + "pf\":" + fmt_num(p.pf, 2);
+    s += x + "freq\":" + fmt_num(p.freq, 1);
+  }
+  s += ",\"n_current\":null";
+  s += ",\"total_current\":" + fmt_num(e.total_current, 3);
+  s += ",\"total_act_power\":" + fmt_num(e.total_act_power, 3);
+  s += ",\"total_aprt_power\":" + fmt_num(e.total_aprt_power, 3);
+  s += ",\"user_calibrated_phase\":[]}";
+  return s;
+}
+
+std::string emdata_status_json(const EmDataOut &d) {
+  static const char *const P[3] = {"a", "b", "c"};
+  std::string s = "{\"id\":0";
+  for (int i = 0; i < 3; i++) {
+    s += std::string(",\"") + P[i] + "_total_act_energy\":" + fmt_num(d.act[i], 2);
+    s += std::string(",\"") + P[i] + "_total_act_ret_energy\":" + fmt_num(d.ret[i], 2);
+  }
+  s += ",\"total_act\":" + fmt_num(d.total_act, 2);
+  s += ",\"total_act_ret\":" + fmt_num(d.total_act_ret, 2) + "}";
+  return s;
+}
+
+}  // namespace esphome::ef_pro3em_meter
