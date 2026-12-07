@@ -74,6 +74,8 @@ int main() {
 
   // --- url_decode / json_escape ---
   CHECK_EQ(url_decode("a%20b+c%2Fd%zz"), std::string("a b c/d%zz"));
+  CHECK_EQ(url_decode("%41"), std::string("A"));
+  CHECK_EQ(url_decode("%4"), std::string("%4"));
   CHECK_EQ(json_escape("a\"b\\c\n\x01"), std::string("a\\\"b\\\\c\\n\\u0001"));
 
   // --- frame_from_get ---
@@ -81,6 +83,8 @@ int main() {
   CHECK_EQ(frame_from_get("Shelly.GetStatus", "", 1), std::string(R"({"id":1,"method":"Shelly.GetStatus"})"));
   CHECK_EQ(frame_from_get("X.Y", "on=true&name=hello%20world&cfg=%7B%22a%22%3A1%7D&neg=-2&q=%22s%22&flag", 3),
            std::string(R"({"id":3,"method":"X.Y","params":{"on":true,"name":"hello world","cfg":{"a":1},"neg":-2,"q":"s","flag":""}})"));
+  // bracket-balanced values are embedded raw without validating nested content
+  CHECK_EQ(frame_from_get("X", "cfg=%7Boops%7D", 1), std::string(R"({"id":1,"method":"X","params":{"cfg":{oops}}})"));
   CHECK_EQ(frame_from_get("X.Y", "v=1.2.3&w=01x", 4), std::string(R"({"id":4,"method":"X.Y","params":{"v":"1.2.3","w":"01x"}})"));
 
   // --- http_get_body ---

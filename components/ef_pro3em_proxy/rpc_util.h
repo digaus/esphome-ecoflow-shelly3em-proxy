@@ -37,9 +37,11 @@ std::string inject_dst(const std::string &frame, const std::string &dst_raw);
 std::string url_decode(const std::string &s);  // %XX and '+' -> ' '; invalid % kept literally
 std::string json_escape(const std::string &s);  // for use inside "..."
 
-// JSON-RPC frame for GET /rpc/<method>?<query>. Values that are valid JSON
-// literals are embedded raw, everything else as JSON string. No "params" key
-// when the query is empty.
+// JSON-RPC frame for GET /rpc/<method>?<query>. Values that look like JSON
+// literals -- numbers, true/false/null, quoted strings, and bracket-balanced
+// {...}/[...] -- are embedded raw (nested content is NOT validated; the real meter
+// rejects malformed ones); everything else as JSON string. No "params" key when
+// the query is empty.
 std::string frame_from_get(const std::string &method, const std::string &query, uint32_t id);
 
 // Body + HTTP status for GET /rpc/<Method> from a JSON-RPC envelope:
