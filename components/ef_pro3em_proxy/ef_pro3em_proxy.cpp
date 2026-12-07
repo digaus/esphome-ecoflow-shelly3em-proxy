@@ -61,6 +61,7 @@ struct ForwardJob {
 struct ForwardResult {
   std::string resp;    // raw forwarded response body ("" on failure)
   std::string id_tok;  // echoed back so the main loop can build the error envelope
+  std::string ip;      // the job's target IP snapshot (the IP this answer came from)
   RpcOrigin origin;    // copied from the job
 };
 // Flash-persisted target selection. Fixed-size POD so it fits ESPHome preferences.
@@ -148,6 +149,7 @@ void EfPro3emProxy::forward_task_(void *arg) {
       continue;
     auto *res = new ForwardResult();
     res->id_tok = job->id_tok;
+    res->ip = job->ip;
     res->origin = std::move(job->origin);
     res->resp = self->forward_http_(job->req, job->ip);
     delete job;
@@ -165,12 +167,15 @@ void EfPro3emProxy::poll_forward_results_() {
   while (xQueueReceive(this->fwd_resp_q_, &res, 0) == pdTRUE && res != nullptr) {
     std::string resp = std::move(res->resp);
     std::string id_tok = std::move(res->id_tok);
+    std::string ip = std::move(res->ip);
     RpcOrigin origin = std::move(res->origin);
     delete res;
     if (resp.empty()) {
       resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
     } else {
-      this->rewrite_real_to_ef_(resp);
+      // Rewrite the IP the request actually went to, not the current target_ip_:
+      // the target may have switched while the forward was in flight.
+      this->rewrite_real_to_ef_(resp, ip);
     }
     ESP_LOGD(TAG, "  <- forwarded response ready (%u bytes)", (unsigned) resp.size());
     this->route_response_(origin, std::move(resp));
@@ -228,7 +233,9 @@ void EfPro3emProxy::route_response_(const RpcOrigin &origin, std::string resp) {
       // The waiting httpd handler owns the other end; if it already timed out the
       // shared_ptr keeps the slot alive and ~HttpReply frees the string.
       auto *p = new std::string(std::move(resp));
-      if (!origin.http || xQueueSend(origin.http->q, &p, 0) != pdTRUE)
+      // q is null if the reply slot's xQueueCreate failed (low heap); xQueueSend
+      // on a null handle would trip configASSERT.
+      if (!origin.http || origin.http->q == nullptr || xQueueSend(origin.http->q, &p, 0) != pdTRUE)
         delete p;
       break;
     }
@@ -355,7 +362,7 @@ std::string EfPro3emProxy::local_envelope_(const std::string &id_tok, const std:
   return std::string("{\"id\":") + id_tok + ",\"src\":\"" + this->ef_id_ + "\",\"result\":" + result_json + "}";
 }
 
-void EfPro3emProxy::rewrite_real_to_ef_(std::string &s) {
+void EfPro3emProxy::rewrite_real_to_ef_(std::string &s, const std::string &real_ip) {
   if (!this->real_id_.empty())
     replace_all(s, this->real_id_, this->ef_id_);
   if (!this->real_mac_upper_.empty())
@@ -364,10 +371,10 @@ void EfPro3emProxy::rewrite_real_to_ef_(std::string &s) {
     replace_all(s, this->real_mac_lower_, to_lower(this->ef_mac_));
   // Proxy mode: LAN clients talk to us, so the real meter's IP must not leak.
   // Quoted match so 192.168.1.5 never hits 192.168.1.50.
-  if (this->lan_mode_ == LanMode::PROXY && !this->target_ip_.empty()) {
+  if (this->lan_mode_ == LanMode::PROXY && !real_ip.empty()) {
     std::string own = this->own_ip_();
     if (!own.empty())
-      replace_all(s, "\"" + this->target_ip_ + "\"", "\"" + own + "\"");
+      replace_all(s, "\"" + real_ip + "\"", "\"" + own + "\"");
   }
 }
 
@@ -421,6 +428,12 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
       delete job;
       ESP_LOGW(TAG, "  forward queue full; rejecting request");
       resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy busy\"}}";
+    } else if (origin.transport != RpcTransport::BLE) {
+      // Worker never came up. drain_inbound_() handles up to 8 LAN messages per
+      // loop(); forwarding them inline could block the main loop for many seconds,
+      // so LAN origins are refused and only BLE keeps the inline fallback.
+      ESP_LOGW(TAG, "  forward worker unavailable; rejecting LAN request");
+      resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy busy\"}}";
     } else {
       // Worker never came up (queue alloc or task create failed) -> inline fallback.
       resp = this->forward_http_(req_json, this->target_ip_);
@@ -428,7 +441,7 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
         resp = std::string("{\"id\":") + id_tok +
                ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
       } else {
-        this->rewrite_real_to_ef_(resp);
+        this->rewrite_real_to_ef_(resp, this->target_ip_);
       }
       ESP_LOGD(TAG, "  -> forwarded to %s (inline fallback)", this->target_ip_.c_str());
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <memory>
@@ -33,6 +34,11 @@ struct RpcOrigin {
 
 enum class InboundKind : uint8_t { RPC, WS_OPEN, WS_CLOSE };
 // Posted by the httpd task, consumed on the main loop. Heap-allocated, passed by pointer.
+// Producer contract (drain_inbound_ relies on it):
+//   WS_OPEN / WS_CLOSE: origin.ws_fd = the socket fd (frame and the rest unused).
+//   RPC over WS:        origin.transport = WS and origin.ws_fd = the socket fd
+//                       (ws_src is filled in on the main loop from the frame's "src").
+//   RPC over HTTP:      origin.transport = HTTP_POST / HTTP_GET and origin.http = reply slot.
 struct InboundMsg {
   InboundKind kind{InboundKind::RPC};
   std::string frame;

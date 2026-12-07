@@ -140,7 +140,9 @@ class EfPro3emProxy : public Component {
   // ---- forwarding / stubs ----
   std::string forward_http_(const std::string &req_json, const std::string &ip);
   std::string local_envelope_(const std::string &id_tok, const std::string &result_json);
-  void rewrite_real_to_ef_(std::string &s);
+  // real_ip: the meter IP the response came from (quoted occurrences are replaced
+  // by our own IP in proxy mode).
+  void rewrite_real_to_ef_(std::string &s, const std::string &real_ip);
 
   // ---- mDNS ----
   void mdns_scan_();
