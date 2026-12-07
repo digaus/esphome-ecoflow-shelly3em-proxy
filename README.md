@@ -128,6 +128,11 @@ validation) and logs a warning. The real meter's MQTT state is shown by the
 "Meter MQTT" text sensor (polled every 60 s; `connected` / `disconnected` /
 `unknown`). The proxy never reboots or reconfigures the meter on its own.
 
+**WiFi and Bluetooth share one radio:** on the ESP32, an active BLE connection
+can keep WiFi from (re)connecting (`Auth Expired` in the log). When WiFi has
+been down for more than 2 s, the proxy therefore stops BLE advertising and
+disconnects BLE clients until WiFi is back.
+
 ### First-time setup
 
 1. Flash the example config to your ESP32. It boots into a WiFi AP

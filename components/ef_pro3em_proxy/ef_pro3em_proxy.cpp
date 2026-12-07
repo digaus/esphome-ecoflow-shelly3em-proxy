@@ -7,6 +7,9 @@
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
 #include "esphome/components/network/util.h"
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
 // Client Characteristic Configuration Descriptor (0x2902) for the notify
 // characteristic. ESPHome's create_characteristic() does NOT auto-add a CCCD
 // (unlike NimBLE), so without this a central cannot subscribe to notifications.
@@ -42,6 +45,8 @@ static constexpr uint32_t STARTUP_SCAN_INTERVAL_MS = 4000;
 // Observation-only poll of the real meter's MQTT.GetStatus.
 static constexpr uint32_t MQTT_STATUS_INTERVAL_MS = 60000;
 static constexpr uint32_t MQTT_REBOOT_HOLD_MS = 10000;  // no MQTT poll this long after a forwarded Shelly.Reboot
+// Pause BLE (advertising + clients) once WiFi has been down this long.
+static constexpr uint32_t WIFI_DOWN_BLE_PAUSE_MS = 2000;
 #ifdef USE_EF_LAN_RPC
 static constexpr uint32_t NOTIFY_BACKOFF_MS = 5000;
 #endif
@@ -429,6 +434,9 @@ void EfPro3emProxy::loop() {
   if (this->server_ == nullptr || !this->server_->is_running())
     return;
 
+  // Needs the server for the client list; runs before anything else BLE-related.
+  this->wifi_ble_guard_();
+
   // Create our Shelly-RPC GATT service once the server is up (improv_ble pattern).
   if (!this->service_created_) {
     ESP_LOGD(TAG, "Creating Shelly-RPC BLE service");
@@ -682,27 +690,84 @@ void EfPro3emProxy::apply_advertising_() {
   // advertising_required_ was compiled to false), and advertising_refresh() stops
   // advertising instead of starting it. With the reference held, every later
   // refresh (name/manufacturer-data change) restarts advertising with our data.
-  if (!this->advertising_started_) {
+  // While BLE is paused (WiFi down) the identity is still updated, but the
+  // reference is only re-claimed by wifi_ble_guard_() once WiFi is back.
+  if (!this->advertising_started_ && !this->ble_paused_) {
     esp32_ble::global_ble->advertising_start();
     this->advertising_started_ = true;
   }
 
-  ESP_LOGI(TAG, "Advertising as '%s' (proxying %s @ %s)", this->ef_name_.c_str(), this->target_instance_.c_str(),
-           this->target_ip_.c_str());
+  if (this->ble_paused_) {
+    ESP_LOGI(TAG, "Identity '%s' set, advertising paused (WiFi down)", this->ef_name_.c_str());
+  } else {
+    ESP_LOGI(TAG, "Advertising as '%s' (proxying %s @ %s)", this->ef_name_.c_str(), this->target_instance_.c_str(),
+             this->target_ip_.c_str());
+  }
+}
+
+void EfPro3emProxy::wifi_ble_guard_() {
+#ifdef USE_WIFI
+  if (wifi::global_wifi_component == nullptr)
+    return;
+  const uint32_t now = App.get_loop_component_start_time();
+  const bool up = wifi::global_wifi_component->is_connected();
+  if (up) {
+    this->wifi_seen_up_ = true;
+    this->wifi_down_ = false;
+    if (this->ble_paused_) {
+      this->ble_paused_ = false;
+      ESP_LOGI(TAG, "WiFi back: resuming BLE advertising");
+      if (!this->ef_id_.empty())
+        this->apply_advertising_();  // re-claims the advertising reference
+    }
+    return;
+  }
+  if (!this->wifi_seen_up_ || this->ble_paused_)
+    return;
+  if (!this->wifi_down_) {
+    this->wifi_down_ = true;
+    this->wifi_down_start_ = now;
+    return;
+  }
+  if (now - this->wifi_down_start_ < WIFI_DOWN_BLE_PAUSE_MS)
+    return;
+  this->ble_paused_ = true;
+  if (this->advertising_started_) {
+    esp32_ble::global_ble->advertising_stop();
+    this->advertising_started_ = false;
+  }
+  // Copy the ids first: closing a connection can update the server's list.
+  const uint8_t n = this->server_->get_client_count();
+  uint16_t ids[USE_ESP32_BLE_MAX_CONNECTIONS];
+  for (uint8_t i = 0; i < n && i < USE_ESP32_BLE_MAX_CONNECTIONS; i++)
+    ids[i] = this->server_->get_clients()[i];
+  for (uint8_t i = 0; i < n && i < USE_ESP32_BLE_MAX_CONNECTIONS; i++)
+    esp_ble_gatts_close(this->server_->get_gatts_if(), ids[i]);
+  ESP_LOGW(TAG, "WiFi down >%us: BLE paused (advertising stopped, %u client(s) disconnected)",
+           (unsigned) (WIFI_DOWN_BLE_PAUSE_MS / 1000), (unsigned) n);
+#endif
 }
 
 std::string EfPro3emProxy::status_string() const {
+  std::string s;
   if (this->target_instance_.empty()) {
     if (this->meters_.empty())
-      return "Searching for 3EM meters...";
-    return "Idle - " + std::to_string(this->meters_.size()) + " meter(s) found, none selected";
+      s = "Searching for 3EM meters...";
+    else
+      s = "Idle - " + std::to_string(this->meters_.size()) + " meter(s) found, none selected";
+  } else {
+    // e.g. "Advertising EcoFlowPro3EM-AABBCCDDEEFF -> 192.168.1.50 (2 found)"
+    s = "Advertising " + this->ef_name_ + " -> " + this->target_ip_ + " (" + std::to_string(this->meters_.size()) +
+        " found)";
   }
-  // e.g. "Advertising EcoFlowPro3EM-AABBCCDDEEFF -> 192.168.1.50 (2 found)"
-  return "Advertising " + this->ef_name_ + " -> " + this->target_ip_ + " (" +
-         std::to_string(this->meters_.size()) + " found)";
+  if (this->ble_paused_)
+    return "BLE paused (WiFi down) - " + s;
+  return s;
 }
 
 std::string EfPro3emProxy::status_short() const {
+  if (this->ble_paused_)
+    return "Paused (WiFi down)";
   if (!this->target_instance_.empty())
     return "Advertising";
   return this->meters_.empty() ? "Searching" : "Idle";

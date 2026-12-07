@@ -146,6 +146,17 @@ class EfPro3emProxy : public Component {
   void derive_ef_identity_(const std::string &mac_upper);
   void apply_advertising_();  // set_name + manufacturer_data + refresh
 
+  // ---- WiFi/BLE coexistence guard ----
+  // WiFi and BLE share the ESP32 radio; an active BLE connection can keep WiFi
+  // from reconnecting. Once WiFi has been down >= WIFI_DOWN_BLE_PAUSE_MS (after a
+  // first connection), release our advertising reference and close all BLE
+  // clients; re-claim advertising when WiFi is back.
+  void wifi_ble_guard_();
+  bool wifi_seen_up_{false};       // guard arms after the first WiFi connection
+  bool wifi_down_{false};          // WiFi currently observed down
+  uint32_t wifi_down_start_{0};    // when it went down (wrap-safe elapsed compare)
+  bool ble_paused_{false};         // advertising released + clients closed
+
   // ---- forwarding / stubs ----
   std::string forward_http_(const std::string &req_json, const std::string &ip);
   // Worker/inline context (never the main loop's BLE path directly): upload the
