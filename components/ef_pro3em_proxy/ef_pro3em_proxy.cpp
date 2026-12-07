@@ -980,6 +980,14 @@ void EfPro3emProxy::ble_demand_tick_() {
     if (!this->ble_fail_logged_) {
       ESP_LOGE(TAG, "BLE stack failed; the BLE switch has no effect");
       this->ble_fail_logged_ = true;
+#ifdef USE_SWITCH
+      // Give the switch a defined state (off) instead of leaving it unknown.
+      if (this->ble_switch_ != nullptr) {
+        this->ble_switch_->publish_state(false);
+        this->ble_pub_state_ = false;
+        this->ble_pub_valid_ = true;
+      }
+#endif
     }
     return;
   }

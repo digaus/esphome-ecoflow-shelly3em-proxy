@@ -115,6 +115,25 @@ int main() {
     CHECK(d.tick(200, true, 1) == BleCmd::NONE);
     CHECK(d.tick(300, true, 0) == BleCmd::DISABLE);
   }
+  // --- external ble.disable during the stop grace: STOPPING + inactive -> OFF,
+  //     no DISABLE; remaining_ms is 0 in STARTING and STOPPING (review NB4) ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.request(true);
+    CHECK(d.tick(0, false, 0) == BleCmd::ENABLE);
+    CHECK(d.state() == BleState::STARTING);
+    CHECK(d.remaining_ms(0) == 0);
+    CHECK(d.tick(10, true, 1) == BleCmd::NONE);
+    CHECK(d.state() == BleState::ON);
+    d.request(false);
+    CHECK(d.tick(100, true, 1) == BleCmd::BEGIN_STOP);
+    CHECK(d.state() == BleState::STOPPING);
+    CHECK(d.remaining_ms(100) == 0);
+    CHECK(d.tick(200, false, 0) == BleCmd::NONE);  // stack already down: no DISABLE
+    CHECK(d.state() == BleState::OFF);
+    CHECK(!d.wanted());
+  }
   // --- manual off: a client that never leaves is cut after STOP_GRACE_MS ---
   {
     BleDemand d;

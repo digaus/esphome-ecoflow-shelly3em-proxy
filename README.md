@@ -107,7 +107,7 @@ switch:
 | `lan_mode` | `direct` | `direct`: no LAN server, identical to earlier versions. `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP, see *LAN RPC interface*. |
 | `rpc_port` | `80` | Port of the Shelly RPC server (`proxy` only). |
 | `notify_interval` | `1s` | How often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). |
-| `ble_mode` | `on_demand` | `on_demand`: the BLE stack is off after boot; turn it on with the BLE switch (needed for EcoFlow onboarding); it turns itself off after `ble_timeout`. `always`: BLE on from boot, no auto-off (behaviour before this option existed). `on_demand` requires `switch: - platform: ef_pro3em_proxy`. |
+| `ble_mode` | `on_demand` | `on_demand`: the BLE stack is off after boot; turn it on with the BLE switch (needed for EcoFlow onboarding); it turns itself off after `ble_timeout`. `always`: BLE on from boot, no auto-off (behaviour before this option existed); cannot be combined with `esp32_ble: enable_on_boot: false` (config error). `on_demand` requires `switch: - platform: ef_pro3em_proxy`. |
 | `ble_timeout` | `10min` | `on_demand` only: BLE turns off this long after it was switched on or after the last BLE client disconnected; never while a client is connected. `0s` = never; otherwise 10s – 24h. |
 
 `ef_model` and `ef_app` default to values captured from a genuine EcoFlow ×
@@ -144,7 +144,10 @@ after the last BLE client disconnected, and is off again after every reboot.
 While BLE is on and WiFi has been down for more than 2 s, the proxy stops BLE
 advertising and disconnects BLE clients until WiFi is back. The status text
 shows `BLE off` while the stack is off. Only one `ef_pro3em_proxy` switch is
-allowed (config validation); do not combine it with your own `ble.enable` /
+allowed (config validation). The switch restores no state: `restore_mode`
+other than `DISABLED`, `restore_state` and `initial_state` are rejected; for BLE
+on from boot use `ble_mode: always`. If the BLE stack fails to start, the switch
+shows off. Do not combine the switch with your own `ble.enable` /
 `ble.disable` automations (the proxy follows them, but its timer then starts
 over).
 

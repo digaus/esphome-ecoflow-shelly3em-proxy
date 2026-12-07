@@ -5,7 +5,7 @@ from esphome.components.esp32 import (
     include_builtin_idf_component,
 )
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_PORT
+from esphome.const import CONF_ENABLE_ON_BOOT, CONF_ID, CONF_PORT
 from esphome.core import CORE
 import esphome.final_validate as fv
 
@@ -109,6 +109,15 @@ def _final_validate(config):
             "ef_pro3em_proxy ble_mode 'on_demand' (the default) keeps BLE off after boot. "
             "Add 'switch: - platform: ef_pro3em_proxy' to switch it on for onboarding, "
             "or set 'ble_mode: always'."
+        )
+    # always starts the BLE stack on the first loop pass, which would silently
+    # override enable_on_boot: false.
+    ble = full.get("esp32_ble") or {}
+    if config[CONF_BLE_MODE] == "always" and not ble.get(CONF_ENABLE_ON_BOOT, True):
+        raise cv.Invalid(
+            "ef_pro3em_proxy ble_mode 'always' starts BLE at boot, which contradicts "
+            "'esp32_ble: enable_on_boot: false'. Remove 'enable_on_boot: false', or use "
+            "'ble_mode: on_demand' (BLE off after boot, switched on by the BLE switch)."
         )
     if config[CONF_LAN_MODE] != "proxy":
         return config
