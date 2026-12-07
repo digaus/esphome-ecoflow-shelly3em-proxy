@@ -86,12 +86,15 @@ def _final_validate(config):
             "which web_server also uses. Set 'web_server: port: 8080' (or another free port), "
             "or set 'lan_mode: direct'."
         )
-    # captive_portal without web_server: web_server_base keeps its hard-coded port 80
-    # (only web_server calls set_port).
-    if web is None and "captive_portal" in full and config[CONF_RPC_PORT] == 80:
+    # Any web_server_base user without web_server (captive_portal, prometheus,
+    # ota platform web_server, ...): web_server_base keeps its hard-coded port 80
+    # (only web_server calls set_port). Auto-loaded components appear in the full
+    # config, so checking web_server_base covers all of them.
+    if web is None and "web_server_base" in full and config[CONF_RPC_PORT] == 80:
         raise cv.Invalid(
-            "ef_pro3em_proxy lan_mode 'proxy' needs port 80, which captive_portal uses when no "
-            "web_server is configured. Add 'web_server: port: 8080', or set 'lan_mode: direct'."
+            "ef_pro3em_proxy lan_mode 'proxy' needs port 80, which web_server_base "
+            "(captive_portal / prometheus / web_server OTA) uses when no web_server is "
+            "configured. Add 'web_server: port: 8080', or set 'lan_mode: direct'."
         )
     return config
 

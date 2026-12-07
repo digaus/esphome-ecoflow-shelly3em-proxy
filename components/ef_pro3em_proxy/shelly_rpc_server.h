@@ -34,7 +34,11 @@ class ShellyRpcServer {
   static constexpr uint32_t REPLY_TIMEOUT_MS = 6000;
   static constexpr uint16_t MAX_CLIENTS = 4;
   static constexpr uint16_t CTRL_PORT = 32769;  // ESPHome's web_server httpd owns the default 32768
+  // Body read bounds: at most BODY_RECV_RETRIES recv timeouts of RECV_WAIT_TIMEOUT_S
+  // each, and BODY_DEADLINE_MS in total -> 408 and the session is closed.
   static constexpr int BODY_RECV_RETRIES = 3;
+  static constexpr uint16_t RECV_WAIT_TIMEOUT_S = 2;
+  static constexpr uint32_t BODY_DEADLINE_MS = 3000;
   // Shelly docs (RPCProtocol / RPCChannels / CommonErrors) do not state the HTTP
   // status for a failed GET /rpc/<Method>; 500 is the plan's assumption.
   static constexpr int HTTP_GET_ERROR_STATUS = 500;

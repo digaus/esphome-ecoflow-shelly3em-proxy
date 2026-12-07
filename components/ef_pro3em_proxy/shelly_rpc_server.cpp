@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 
+#include <esp_timer.h>
 #include <lwip/inet.h>
 #include <lwip/sockets.h>
 
@@ -108,6 +109,7 @@ bool ShellyRpcServer::start(uint16_t port, uint16_t web_port, QueueHandle_t inbo
   cfg.max_uri_handlers = 8;
   cfg.lru_purge_enable = true;
   cfg.stack_size = 6144;
+  cfg.recv_wait_timeout = RECV_WAIT_TIMEOUT_S;
   cfg.uri_match_fn = httpd_uri_match_wildcard;
   cfg.global_user_ctx = this;
   cfg.global_user_ctx_free_fn = [](void *) {};  // httpd must NOT free() this object on stop
@@ -172,18 +174,31 @@ esp_err_t ShellyRpcServer::post_rpc_(httpd_req_t *req) {
   auto *self = static_cast<ShellyRpcServer *>(req->user_ctx);
   if (req->content_len == 0)
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty body");
-  if (req->content_len > MAX_BODY)
-    return httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "body too large");
+  // 413 / 408 return ESP_FAIL after the error response: httpd then closes the
+  // session instead of purging the (possibly huge or trickling) remaining body in
+  // the single httpd task.
+  if (req->content_len > MAX_BODY) {
+    httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "body too large");
+    return ESP_FAIL;
+  }
 
   std::string body(req->content_len, '\0');
   size_t got = 0;
   int timeouts = 0;
+  // Overall deadline, not only per-recv timeouts: a client trickling one byte
+  // every few seconds would otherwise hold the single httpd task for hours.
+  const int64_t deadline_us = esp_timer_get_time() + int64_t(BODY_DEADLINE_MS) * 1000;
   while (got < body.size()) {
+    if (esp_timer_get_time() > deadline_us) {
+      httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "body timeout");
+      return ESP_FAIL;
+    }
     int r = httpd_req_recv(req, body.data() + got, body.size() - got);
     if (r == HTTPD_SOCK_ERR_TIMEOUT) {
-      // A stalled client must not hold the single httpd task for long.
-      if (++timeouts > BODY_RECV_RETRIES)
-        return httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "body timeout");
+      if (++timeouts >= BODY_RECV_RETRIES) {
+        httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "body timeout");
+        return ESP_FAIL;
+      }
       continue;
     }
     if (r <= 0)
@@ -214,6 +229,7 @@ esp_err_t ShellyRpcServer::get_rpc_method_(httpd_req_t *req) {
   size_t q = method.find('?');
   if (q != std::string::npos)
     method.resize(q);
+  method = url_decode(method);  // e.g. /rpc/Shelly%2EGetStatus; json_escape in frame_from_get covers quotes
   if (method.empty())
     return httpd_resp_send_404(req);
 
