@@ -119,7 +119,7 @@ int main() {
     s = R"({"a":1})";
     neutralize_available_updates(s);
     CHECK_EQ(s, std::string(R"({"a":1})"));
-    s = R"({"available_updates" : {}})";
+    s = R"({"available_updates" : {"s":1}})";
     neutralize_available_updates(s);
     CHECK_EQ(s, std::string(R"({"available_updates" : {}})"));
     s = R"({"x":{"available_updates":{"s":1}},"y":{"available_updates":{"t":{"u":2}}}})";

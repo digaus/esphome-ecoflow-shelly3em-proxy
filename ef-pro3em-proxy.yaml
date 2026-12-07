@@ -44,7 +44,8 @@ external_components:
 
 ef_pro3em_proxy:
   id: ef_proxy
-  # EF identity fields default to the captured EFPEM values; override if needed.
+  # ef_model / ef_app default to captured EFPEM values, ef_fw / ef_ver to the
+  # current Pro3EMEF stable firmware (see README); override if needed.
   rescan_interval: 30s
   # LAN Shelly RPC (HTTP + WebSocket on port 80). Opt-in; requires moving the
   # web UI first:  web_server: { port: 8080 }
