@@ -397,19 +397,21 @@ void EfPro3emProxy::virtual_notify_tick_() {
     return;
   // PLAN_B4 Task 5b: no periodic em data while BLE is in use (onboarding needs only
   // BLE + MQTT, Human decision 2026-12-08); resumes when BLE is off.
-  if (this->em_quiet())
-    return;
-  this->last_notify_ = now;
+  const bool quiet = this->em_quiet();
+  if (!quiet)
+    this->last_notify_ = now;
   // PLAN_B4 Task 5b: the ~2 KB Shelly.GetStatus frame aborted the device on a full heap
   // (gate run 2026-12-08 11:13: rpc_shelly_status_ -> result_envelope -> operator new).
-  if (!this->notify_heap_guard_.allow(largest_internal_block())) {
-    uint32_t n = 0, block = 0;
-    if (this->notify_heap_guard_.take_warn(now, &n, &block))
-      ESP_LOGW(TAG, "Virtual NotifyStatus: %u skipped for low memory (largest free block %u B < %u B; %u since boot)",
-               (unsigned) n, (unsigned) block, (unsigned) HeapGuard::NOTIFY_MIN_BLOCK,
-               (unsigned) this->notify_heap_guard_.total());
+  const bool skip = !quiet && !this->notify_heap_guard_.allow(largest_internal_block());
+  // On every pass, not only on a skip (code review cycle 1 NB1): skips after the first
+  // WARN are reported at most WARN_INTERVAL_MS later, also once the heap has recovered.
+  uint32_t n = 0, block = 0;
+  if (this->notify_heap_guard_.take_warn(now, &n, &block))
+    ESP_LOGW(TAG, "Virtual NotifyStatus: %u skipped for low memory (largest free block %u B < %u B; %u since boot)",
+             (unsigned) n, (unsigned) block, (unsigned) HeapGuard::NOTIFY_MIN_BLOCK,
+             (unsigned) this->notify_heap_guard_.total());
+  if (quiet || skip)
     return;
-  }
   const std::string req = "{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"Shelly.GetStatus\"}";
   const std::string method = "Shelly.GetStatus";
   const std::string method_lc = "shelly.getstatus";
