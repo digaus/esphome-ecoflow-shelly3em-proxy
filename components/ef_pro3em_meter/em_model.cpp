@@ -106,36 +106,54 @@ std::string emdata_status_json(const EmDataOut &d) {
   return s;
 }
 
+// Appends ,"<ph>_<key>":<value> (append-only, no temporaries besides fmt_num's result).
+static void append_kv(std::string &s, char ph, const char *key, double v, int dp) {
+  s += ",\"";
+  s += ph;
+  s += '_';
+  s += key;
+  s += "\":";
+  s += fmt_num(v, dp);
+}
+
 std::string em_notify_json(const EmOut &e) {
-  static const char *const P[3] = {"a", "b", "c"};
+  static const char P[3] = {'a', 'b', 'c'};
   std::string s;
+  s.reserve(640);  // a typical frame body is ~480 B; one allocation on the 1 Hz path
   for (int i = 0; i < 3; i++) {
     const PhaseOut &p = e.ph[i];
-    const std::string x = std::string(",\"") + P[i] + "_";
-    s += x + "act_power\":" + fmt_num(p.act_power, 1);
-    s += x + "aprt_power\":" + fmt_num(p.aprt_power, 1);
-    s += x + "current\":" + fmt_num(p.current, 3);
-    s += x + "freq\":" + fmt_num(p.freq, 1);
-    s += x + "pf\":" + fmt_num(p.pf, 2);
-    s += x + "voltage\":" + fmt_num(p.voltage, 1);
+    append_kv(s, P[i], "act_power", p.act_power, 1);
+    append_kv(s, P[i], "aprt_power", p.aprt_power, 1);
+    append_kv(s, P[i], "current", p.current, 3);
+    append_kv(s, P[i], "freq", p.freq, 1);
+    append_kv(s, P[i], "pf", p.pf, 2);
+    append_kv(s, P[i], "voltage", p.voltage, 1);
   }
   s += ",\"n_current\":null";
-  s += ",\"total_act_power\":" + fmt_num(e.total_act_power, 3);
-  s += ",\"total_aprt_power\":" + fmt_num(e.total_aprt_power, 3);
-  s += ",\"total_current\":" + fmt_num(e.total_current, 3) + "}";
+  s += ",\"total_act_power\":";
+  s += fmt_num(e.total_act_power, 3);
+  s += ",\"total_aprt_power\":";
+  s += fmt_num(e.total_aprt_power, 3);
+  s += ",\"total_current\":";
+  s += fmt_num(e.total_current, 3);
+  s += '}';
   s[0] = '{';  // replace the leading ','
   return s;
 }
 
 std::string emdata_notify_json(const EmDataOut &d) {
-  static const char *const P[3] = {"a", "b", "c"};
+  static const char P[3] = {'a', 'b', 'c'};
   std::string s;
+  s.reserve(320);
   for (int i = 0; i < 3; i++) {
-    s += std::string(",\"") + P[i] + "_total_act_energy\":" + fmt_num(d.act[i], 2);
-    s += std::string(",\"") + P[i] + "_total_act_ret_energy\":" + fmt_num(d.ret[i], 2);
+    append_kv(s, P[i], "total_act_energy", d.act[i], 2);
+    append_kv(s, P[i], "total_act_ret_energy", d.ret[i], 2);
   }
-  s += ",\"total_act\":" + fmt_num(d.total_act, 2);
-  s += ",\"total_act_ret\":" + fmt_num(d.total_act_ret, 2) + "}";
+  s += ",\"total_act\":";
+  s += fmt_num(d.total_act, 2);
+  s += ",\"total_act_ret\":";
+  s += fmt_num(d.total_act_ret, 2);
+  s += '}';
   s[0] = '{';
   return s;
 }

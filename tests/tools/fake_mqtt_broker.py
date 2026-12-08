@@ -6,8 +6,11 @@ or TLS with --cert/--key), grants every subscription with QoS <= 1, PUBACKs
 QoS 1 publishes, answers PINGREQ, routes publishes to exact-topic subscribers,
 logs every packet as one JSON line, and can inject cloud RPC requests
 (--inject) on the client's "<prefix>/rpc" subscription, drop connections
-(--drop-after) or refuse CONNECT (--refuse-rc). The CONNECT password and any
-"pass" JSON value are never logged in cleartext (length + sha256 prefix).
+(--drop-after) or refuse CONNECT (--refuse-rc). The CONNECT password and the
+value of any JSON key containing "pass" (also nested, and inside JSON strings that
+are themselves JSON) are never logged in cleartext: only their length is logged
+(no hash: an unsalted hash prefix would help a dictionary attack on the log).
+Requires Python >= 3.11 (possessive regex quantifiers in the escaped-form fallback).
 
   fake_mqtt_broker.py --listen 0.0.0.0:8893 [--cert C --key K] --out log.jsonl
                       [--inject steps.jsonl] [--drop-after S] [--refuse-rc N]
@@ -20,25 +23,97 @@ logs every packet as one JSON line, and can inject cloud RPC requests
 import argparse
 import asyncio
 import datetime
-import hashlib
 import json
 import re
 import ssl
 import sys
 
-PASS_RE = re.compile(r'("pass"\s*:\s*)"(?:[^"\\]|\\.)*"')
+# Fallback patterns for payloads that do not parse as JSON (truncated, binary, ...):
+# a "pass"-like key with a string or number value, plain and in the once-escaped form
+# of a JSON string inside JSON (\"pass\":\"...\"). In the escaped form a quote inside
+# the value is a run of >= 2 backslashes + '"'; the value ends at exactly one
+# backslash + '"' (possessive quantifiers, so a backslash run is never split). Values
+# that are already a placeholder are left alone.
+PASS_RE = re.compile(
+    r'("[^"\\]*pass[^"\\]*"\s*:\s*)("(?!<redacted \d+ bytes>")(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*)', re.I)
+PASS_ESC_RE = re.compile(
+    r'(\\"[^"\\]*pass[^"\\]*\\"\s*:\s*\\")(?!<redacted \d+ bytes>\\")'
+    r'((?:[^"\\]|(?:\\){2,}+"|(?:\\)++[^"\\])*+)(\\")', re.I)
 
 
 def now_ts():
     return datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
-def redact(b):
-    return "<redacted %d bytes sha256:%s>" % (len(b), hashlib.sha256(b).hexdigest()[:8])
+def redact(n):
+    """Placeholder for a secret of n bytes: the length only, no fingerprint."""
+    return "<redacted %d bytes>" % n
+
+
+def _is_pass_key(k):
+    return isinstance(k, str) and "pass" in k.lower()
+
+
+def _redact_obj(o):
+    """(redacted copy, changed). Values of pass-like keys -> placeholder (null / true /
+    false stay visible: "pass cleared" remains diagnosable); strings that parse as a JSON
+    object or array are redacted recursively and re-serialised."""
+    if isinstance(o, dict):
+        out, changed = {}, False
+        for k, v in o.items():
+            if _is_pass_key(k) and v is not None and not isinstance(v, bool):
+                raw = v if isinstance(v, str) else json.dumps(v, separators=(",", ":"))
+                out[k], changed = redact(len(raw.encode())), True
+            else:
+                out[k], c = _redact_obj(v)
+                changed |= c
+        return out, changed
+    if isinstance(o, list):
+        items = [_redact_obj(v) for v in o]
+        return [v for v, _ in items], any(c for _, c in items)
+    if isinstance(o, str) and o[:1] in ("{", "[") and "pass" in o.lower():
+        try:
+            inner = json.loads(o)
+        except ValueError:
+            return _redact_str_fallback(o)
+        r, c = _redact_obj(inner)
+        return (json.dumps(r, separators=(",", ":"), ensure_ascii=False), True) if c else (o, False)
+    return o, False
+
+
+def _esc_len(v):
+    """Length of the decoded value of the escaped-form fallback (2x unescaped)."""
+    try:
+        return len(json.loads('"%s"' % json.loads('"%s"' % v)).encode())
+    except ValueError:
+        return len(v.encode())
+
+
+def _str_len(v):
+    try:
+        return len(json.loads(v).encode()) if v.startswith('"') else len(v.encode())
+    except ValueError:
+        return len(v.encode())
+
+
+def _redact_str_fallback(t):
+    t2 = PASS_ESC_RE.sub(lambda m: m.group(1) + redact(_esc_len(m.group(2))) + m.group(3), t)
+    t2 = PASS_RE.sub(lambda m: m.group(1) + '"' + redact(_str_len(m.group(2))) + '"', t2)
+    return t2, t2 != t
 
 
 def redact_text(t):
-    return PASS_RE.sub(lambda m: m.group(1) + '"' + redact(m.group(0).encode()) + '"', t)
+    """Payload text for the log with every pass-like value replaced by its length.
+    Parsable JSON is redacted structurally (re-serialised compactly only if something
+    was redacted, otherwise logged verbatim); the regexes cover the rest."""
+    try:
+        o = json.loads(t)
+    except ValueError:
+        return _redact_str_fallback(t)[0]
+    r, changed = _redact_obj(o)
+    if not changed:
+        return _redact_str_fallback(t)[0]
+    return _redact_str_fallback(json.dumps(r, separators=(",", ":"), ensure_ascii=False))[0]
 
 
 def enc_str(s):
@@ -77,12 +152,14 @@ class Broker:
     async def read_packet(self, r):
         first = (await r.readexactly(1))[0]
         mult, n = 1, 0
-        while True:
+        for k in range(4):  # MQTT 3.1.1 2.2.3: at most 4 remaining-length bytes
             d = (await r.readexactly(1))[0]
             n += (d & 0x7F) * mult
             if not d & 0x80:
                 break
             mult *= 128
+        else:
+            raise ValueError("malformed remaining length")
         return first, await r.readexactly(n) if n else b""
 
     def send_publish(self, w, topic, payload, conn):
@@ -131,11 +208,12 @@ class Broker:
                              clean_session=bool(flags & 0x02), keepalive=keepalive, client_id=cid,
                              will_topic=will[0] if will else None, will_payload=will[1] if will else None,
                              will_qos=will[2] if will else None, will_retain=will[3] if will else None,
-                             username=user, password=redact(pw) if pw is not None else None)
+                             username=user, password=redact(len(pw)) if pw is not None else None)
                     rc = self.args.refuse_rc
                     w.write(packet(0x20, bytes([0, rc])))
                     self.log(conn=conn, dir="broker->client", type="CONNACK", return_code=rc)
                     if rc:
+                        will = None  # refused: no session, so no will (MQTT 3.1.1 3.1.2.5)
                         await w.drain()
                         break
                     if self.args.drop_after:
@@ -183,7 +261,8 @@ class Broker:
                 else:
                     self.log(conn=conn, dir="client->broker", type="TYPE%d" % ptype, len=len(body))
                 await w.drain()
-        except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError) as e:
+        except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError, UnicodeDecodeError, IndexError,
+                ValueError) as e:
             self.log(conn=conn, event="error", error=type(e).__name__)
         finally:
             for t in tasks:

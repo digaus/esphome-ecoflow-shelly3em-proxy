@@ -2,6 +2,7 @@
 #include "../ef_pro3em_proxy/rpc_util.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace esphome::ef_pro3em_meter {
 
@@ -123,6 +124,7 @@ bool ChunkAssembler::feed(const char *topic, size_t topic_len, const char *data,
     }
     this->topic_.assign(topic != nullptr ? topic : "", topic != nullptr ? topic_len : 0);
     this->buf_.clear();
+    this->buf_.reserve(total);  // one allocation instead of realloc copies per chunk
     this->total_ = total;
   } else if (!this->active_) {
     return false;  // tail of a dropped message
@@ -152,14 +154,34 @@ std::string format_ts(int64_t unix_ms) {
   return buf;
 }
 
-static std::string head(const std::string &src, const std::string &dst, const char *method) {
-  return "{\"src\":\"" + json_escape(src) + "\",\"dst\":\"" + json_escape(dst) + "\",\"method\":\"" + method +
-         "\",\"params\":";
+// Frame start {"src":"<src>","dst":"<dst>","method":"<method>","params": appended to a
+// string reserved for the whole frame (extra = bytes that follow), so the 1 Hz em:0
+// path allocates once (append-only, no operator+ temporaries).
+static std::string head(const std::string &src, const std::string &dst, const char *method, size_t extra) {
+  const std::string s_esc = json_escape(src), d_esc = json_escape(dst);
+  std::string s;
+  s.reserve(48 + s_esc.size() + d_esc.size() + std::strlen(method) + extra);
+  s += "{\"src\":\"";
+  s += s_esc;
+  s += "\",\"dst\":\"";
+  s += d_esc;
+  s += "\",\"method\":\"";
+  s += method;
+  s += "\",\"params\":";
+  return s;
 }
 
 std::string notify_status_frame(const std::string &src, const std::string &dst, const std::string &ts,
                                 const std::string &component, const std::string &json) {
-  return head(src, dst, "NotifyStatus") + "{\"ts\":" + ts + ",\"" + component + "\":" + json + "}}";
+  std::string s = head(src, dst, "NotifyStatus", 16 + ts.size() + component.size() + json.size());
+  s += "{\"ts\":";
+  s += ts;
+  s += ",\"";
+  s += component;
+  s += "\":";
+  s += json;
+  s += "}}";
+  return s;
 }
 
 // Index of the '}' that closes the object starting at s[0] (string- and escape-aware
@@ -203,12 +225,25 @@ std::string notify_full_status_frame(const std::string &src, const std::string &
   else
     body.resize(last + 1);
   const bool empty = body.find_first_not_of(" \t\r\n", 1) == body.size() - 1;
-  return head(src, dst, "NotifyFullStatus") + "{\"ts\":" + ts + (empty ? "" : ",") + body.substr(1) + "}";
+  std::string s = head(src, dst, "NotifyFullStatus", 16 + ts.size() + body.size());
+  s += "{\"ts\":";
+  s += ts;
+  if (!empty)
+    s += ',';
+  s.append(body, 1, std::string::npos);
+  s += '}';
+  return s;
 }
 
 std::string notify_event_frame(const std::string &src, const std::string &dst, const std::string &ts,
                                const std::string &events_array) {
-  return head(src, dst, "NotifyEvent") + "{\"ts\":" + ts + ",\"events\":" + events_array + "}}";
+  std::string s = head(src, dst, "NotifyEvent", 24 + ts.size() + events_array.size());
+  s += "{\"ts\":";
+  s += ts;
+  s += ",\"events\":";
+  s += events_array;
+  s += "}}";
+  return s;
 }
 
 bool em_notify_due(uint32_t ms_since_last, uint32_t interval_ms) { return ms_since_last >= interval_ms; }

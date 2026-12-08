@@ -102,11 +102,15 @@ static constexpr uint32_t EM_NOTIFY_INTERVAL_DEFAULT_MS = 1000;
 // True once ms_since_last (an unsigned millis() difference, wrap-safe) reached interval_ms.
 bool em_notify_due(uint32_t ms_since_last, uint32_t interval_ms);
 
-// Largest inbound MQTT message the link reassembles (ChunkAssembler limit). Must
-// hold a Script.PutCode frame with SCRIPT_MAX_CODE (4096, script_emu.h) code
-// characters plus JSON escaping and the envelope (the captured 806-char script
-// is a ~1 KB frame); Task 8 static_asserts MQTT_RX_MAX >= SCRIPT_MAX_CODE + 512.
-// Larger messages are dropped without a reply (no "src" is available then).
-static constexpr size_t MQTT_RX_MAX = 4096 + 1024;
+// Largest inbound MQTT message the link reassembles (ChunkAssembler limit; a cap
+// only: the buffer grows to the actual message size, so a typical ~1 KB frame costs
+// ~1 KB of heap while it is being reassembled). Sized as 2 * SCRIPT_MAX_CODE (4096,
+// script_emu.h) + 1024: a Script.PutCode frame whose code characters are ALL escaped
+// to 2 bytes (\" \\ \n \t ...) plus the envelope still fits (the captured 806-char
+// script is a ~1 KB frame). Not covered: code made mostly of other control
+// characters (6-byte \u00XX escapes). Task 8 static_asserts
+// MQTT_RX_MAX >= 2 * SCRIPT_MAX_CODE + 1024. Larger messages are dropped without a
+// reply (no "src" is available then).
+static constexpr size_t MQTT_RX_MAX = 2 * 4096 + 1024;
 
 }  // namespace esphome::ef_pro3em_meter

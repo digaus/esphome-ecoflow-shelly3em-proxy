@@ -6,7 +6,12 @@ install): .venv/bin/python tests/tools/test_fake_mqtt_broker.py
 Starts the broker as a subprocess (plain TCP and TLS with a throw-away
 self-signed cert from `openssl`), connects like the ESP link (will, birth,
 subscribe <prefix>/rpc, QoS 1 publish), checks injected RPC delivery, the
-password redaction and the will on an abrupt close. Prints ALL TESTS PASSED.
+password redaction (CONNECT password, plain and nested/escaped "pass" values: only
+the length is logged) and the will on an abrupt close. A raw-socket case covers
+--refuse-rc (CONNACK rc, no will), --drop-after (drop event, then the will),
+PINGREQ, a >= 16 KB client publish (3-byte remaining length, checked by the logged
+len) and malformed input (5-byte remaining length, non-UTF-8 client id -> an
+"error" line). Prints ALL TESTS PASSED.
 """
 import json
 import os
@@ -79,6 +84,11 @@ def run_case(tmp, tls):
         info.wait_for_publish(3)
         assert info.is_published(), "no PUBACK"
         c.publish(PREFIX + "/events/rpc", '{"x":1,"pass":"S3cretXYZ"}', 1).wait_for_publish(3)
+        # nested: a JSON string that is itself JSON, two levels deep, and a numeric pass
+        nested = json.dumps({"params": {"cfg": json.dumps({"pass": "Nested123",
+                                                           "inner": json.dumps({"Password": "Deep4567"})}),
+                                        "config": {"pass": 98765432}}})
+        c.publish(PREFIX + "/events/rpc", nested, 1).wait_for_publish(3)
         time.sleep(1.0)
         # abrupt close -> will
         c.loop_stop()
@@ -89,11 +99,16 @@ def run_case(tmp, tls):
         proc.wait(5)
     recs = [json.loads(l) for l in open(log)]
     text = open(log).read()
-    assert "S3cretXYZ" not in text, "secret leaked into the log"
+    for secret in ("S3cretXYZ", "Nested123", "Deep4567", "98765432"):
+        assert secret not in text, "secret %s leaked into the log" % secret
+    assert "sha256" not in text, "a fingerprint was logged (length only)"
+    pubs = [r for r in recs if r.get("type") == "PUBLISH" and r["dir"] == "client->broker"]
+    assert any('"pass":"<redacted 9 bytes>"' in r["payload"] for r in pubs), pubs
+    assert any(r"\"pass\":\"<redacted 9 bytes>\"" in r["payload"] for r in pubs), pubs
     con = [r for r in recs if r.get("type") == "CONNECT"][0]
     assert con["client_id"] == "SM3ATEST" and con["keepalive"] == 60 and con["clean_session"]
     assert con["will_topic"] == PREFIX + "/online" and con["will_payload"] == "false" and con["will_retain"]
-    assert con["password"].startswith("<redacted 9 bytes")
+    assert con["password"] == "<redacted 9 bytes>"
     sub = [r for r in recs if r.get("type") == "SUBSCRIBE"][0]
     assert sub["granted"] == [1]
     assert any(r.get("event") == "will" for r in recs), "no will on abrupt close"
@@ -104,10 +119,129 @@ def run_case(tmp, tls):
     assert "/shelly/thing/property/SM3ATEST/post" in json.loads(got[1][1])["params"]["code"]
 
 
+def enc_str(b):
+    return len(b).to_bytes(2, "big") + b
+
+
+def mqtt_packet(first, body):
+    out, n = bytearray([first]), len(body)
+    while True:
+        d, n = n % 128, n // 128
+        out.append(d | (0x80 if n else 0))
+        if not n:
+            return bytes(out) + body
+
+
+def raw_connect(port, cid=b"SM3ARAW"):
+    """CONNECT 3.1.1, clean session, will <prefix>/online "false" QoS0 retain, user + password."""
+    s = socket.create_connection(("127.0.0.1", port), 3)
+    s.settimeout(3)
+    flags = 0x80 | 0x40 | 0x20 | 0x04 | 0x02
+    body = (enc_str(b"MQTT") + bytes([4, flags]) + (60).to_bytes(2, "big") + enc_str(cid)
+             + enc_str((PREFIX + "/online").encode()) + enc_str(b"false") + enc_str(b"u") + enc_str(b"S3cretXYZ"))
+    s.sendall(mqtt_packet(0x10, body))
+    return s
+
+
+def recv_exact(s, n):
+    b = b""
+    while len(b) < n:
+        chunk = s.recv(n - len(b))
+        if not chunk:
+            raise EOFError("closed after %d bytes" % len(b))
+        b += chunk
+    return b
+
+
+def run_broker(tmp, name, *extra):
+    port = free_port()
+    log = os.path.join(tmp, "log_%s.jsonl" % name)
+    proc = subprocess.Popen([sys.executable, BROKER, "--listen", "127.0.0.1:%d" % port, "--out", log, *extra])
+    wait_port(port)
+    return proc, port, log
+
+
+def read_log(proc, log):
+    proc.terminate()
+    proc.wait(5)
+    text = open(log).read()
+    assert "S3cretXYZ" not in text, "secret leaked into the log"
+    return [json.loads(l) for l in text.splitlines()]
+
+
+def by_conn(recs):
+    """Records per connection, without conn 1 (the wait_port() probe)."""
+    out = {}
+    for r in recs:
+        if r.get("conn", 1) != 1:
+            out.setdefault(r["conn"], []).append(r)
+    return out
+
+
+def run_refuse(tmp):
+    proc, port, log = run_broker(tmp, "refuse", "--refuse-rc", "5")
+    try:
+        s = raw_connect(port)
+        assert recv_exact(s, 4) == bytes([0x20, 2, 0, 5]), "no CONNACK rc 5"
+        assert s.recv(1) == b"", "broker kept a refused connection open"
+        s.close()
+        time.sleep(0.3)
+    finally:
+        recs = read_log(proc, log)
+    conns = by_conn(recs)
+    assert len(conns) == 1, conns
+    c = list(conns.values())[0]
+    assert [r for r in c if r.get("type") == "CONNACK"][0]["return_code"] == 5
+    assert not any(r.get("event") == "will" for r in c), "will logged for a refused CONNECT"
+    assert c[-1].get("event") == "close"
+
+
+def run_drop(tmp):
+    proc, port, log = run_broker(tmp, "drop", "--drop-after", "1.5")
+    try:
+        # malformed input first: 5 remaining-length bytes, then a non-UTF-8 client id
+        s = socket.create_connection(("127.0.0.1", port), 3)
+        s.sendall(bytes([0x10, 0x80, 0x80, 0x80, 0x80, 0x01]))
+        s.settimeout(3)
+        assert s.recv(1) == b""
+        s.close()
+        s = raw_connect(port, cid=b"\xff\xfe")
+        assert s.recv(1) == b""
+        s.close()
+        # accepted connection: PINGREQ, a 20000-byte QoS 1 publish, then the broker drops it
+        s = raw_connect(port)
+        assert recv_exact(s, 4) == bytes([0x20, 2, 0, 0]), "no CONNACK rc 0"
+        s.sendall(bytes([0xC0, 0]))
+        assert recv_exact(s, 2) == bytes([0xD0, 0]), "no PINGRESP"
+        payload = b"x" * 20000
+        s.sendall(mqtt_packet(0x32, enc_str((PREFIX + "/events/rpc").encode()) + (7).to_bytes(2, "big") + payload))
+        assert recv_exact(s, 4) == bytes([0x40, 2, 0, 7]), "no PUBACK"
+        assert s.recv(1) == b"", "not dropped"
+        s.close()
+        time.sleep(0.3)
+    finally:
+        recs = read_log(proc, log)
+    conns = by_conn(recs)
+    assert len(conns) == 3, conns
+    bad_len, bad_cid, ok = (conns[k] for k in sorted(conns))
+    for c, err in ((bad_len, "ValueError"), (bad_cid, "UnicodeDecodeError")):
+        assert any(r.get("event") == "error" and r.get("error") == err for r in c), c
+        assert c[-1].get("event") == "close"
+    assert any(r.get("type") == "PINGREQ" for r in ok)
+    pub = [r for r in ok if r.get("type") == "PUBLISH"]
+    assert len(pub) == 1 and pub[0]["len"] == 20000 and pub[0]["qos"] == 1, pub
+    ev = [r.get("event") for r in ok if r.get("event")]
+    assert "drop" in ev and "will" in ev and ev.index("drop") < ev.index("will"), ev
+    will = [r for r in ok if r.get("event") == "will"][0]
+    assert will["topic"] == PREFIX + "/online" and will["payload"] == "false" and will["retain"]
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         run_case(tmp, tls=False)
         run_case(tmp, tls=True)
+        run_refuse(tmp)
+        run_drop(tmp)
     print("ALL TESTS PASSED")
 
 

@@ -1,6 +1,7 @@
 // Host-side tests for ef_pro3em_meter/minute_agg. Build + run: see PLAN_B4 V1.
 #include "minute_agg.h"
 #include "mqtt_proto.h"
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -35,6 +36,17 @@ static EmOut sample(float pa, float va, float ia, float sa) {
     e.ph[i].voltage = 230.0f;
   }
   return e;
+}
+
+// The first value of a record (phase a import energy).
+static double first_value(const std::string &v) { return std::stod(v.substr(2)); }
+// The n-th (0-based) value of a record.
+static std::string nth_value(const std::string &v, size_t n) {
+  size_t b = 2;
+  for (size_t k = 0; k < n; k++)
+    b = v.find(',', b) + 1;
+  const size_t e = v.find_first_of(",]", b);
+  return v.substr(b, e - b);
 }
 
 int main() {
@@ -86,6 +98,105 @@ int main() {
     std::string v;
     CHECK(a.values_json(s1, &v));
     CHECK_EQ(v.substr(0, 30), std::string("[[1.2500,1.2500,0.0000,0.0000,"));
+  }
+
+  // --- window boundary carry (review cycle 1, Blocking 1): constant 600 W, 10 s
+  //     sampling, two windows; the sum equals power x elapsed time ---
+  {
+    MinuteAggregator a;
+    a.reset(EmDataOut{});
+    uint32_t t = 5000;
+    for (int k = 0; k < 6; k++, t += 10000)  // 5 s .. 55 s
+      a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), t);
+    std::string v1, v2;
+    CHECK(a.values_json(EmDataOut{}, &v1));
+    a.reset(EmDataOut{});  // :60 boundary
+    CHECK(a.samples() == 0);
+    for (int k = 0; k < 6; k++, t += 10000)  // 65 s .. 115 s
+      a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), t);
+    CHECK(a.values_json(EmDataOut{}, &v2));
+    // first window: 5..55 s = 50 s; second: 55..115 s = 60 s (boundary interval carried)
+    CHECK_EQ(nth_value(v1, 0), std::string("8.3333"));
+    CHECK_EQ(nth_value(v2, 0), std::string("10.0000"));
+    // elapsed time from the first to the last sample: 110 s at 600 W = 18.3333 Wh
+    CHECK(std::fabs(first_value(v1) + first_value(v2) - 600.0 * 110.0 / 3600.0) < 1e-3);
+    // reset() cleared the previous window: min/max/avg come from the new window only
+    CHECK(a.samples() == 6);
+    a.reset(EmDataOut{});
+    a.add(sample(100.0f, 240.0f, 1.0f, 240.0f), t);  // gap 10 s, carried power 600 W
+    std::string v3;
+    CHECK(a.values_json(EmDataOut{}, &v3));
+    CHECK_EQ(nth_value(v3, 0), std::string("1.6667"));  // 10 s at 600 W
+    CHECK_EQ(nth_value(v3, 6), std::string("100.0"));   // max_act_power of the new window only
+    CHECK_EQ(nth_value(v3, 7), std::string("100.0"));
+    CHECK_EQ(nth_value(v3, 12), std::string("240.000"));  // avg_voltage
+  }
+  // --- boundary carry skipped after a gap > 60 s (stale period / reconnect, L1) ---
+  {
+    MinuteAggregator a;
+    a.reset(EmDataOut{});
+    a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), 0);
+    a.reset(EmDataOut{});
+    a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), 60001);  // 60.001 s later: not credited
+    a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), 70001);
+    std::string v;
+    CHECK(a.values_json(EmDataOut{}, &v));
+    CHECK_EQ(nth_value(v, 0), std::string("1.6667"));
+    a.reset(EmDataOut{});
+    a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), 130001);  // exactly 60 s: credited
+    CHECK(a.values_json(EmDataOut{}, &v));
+    CHECK_EQ(nth_value(v, 0), std::string("10.0000"));
+  }
+  // --- add() across a millis() wrap ---
+  {
+    MinuteAggregator a;
+    a.reset(EmDataOut{});
+    a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), 0xFFFFF000u);
+    a.add(sample(600.0f, 230.0f, 2.6f, 600.0f), 0x00000F00u);  // 7936 ms later
+    std::string v;
+    CHECK(a.values_json(EmDataOut{}, &v));
+    CHECK_EQ(nth_value(v, 0), std::string("1.3227"));
+  }
+  // --- start counters valid, end invalid -> integration fallback ---
+  {
+    EmDataOut s0;
+    s0.valid = true;
+    s0.act[0] = 1000.0;
+    MinuteAggregator a;
+    a.reset(s0);
+    a.add(sample(360.0f, 230.0f, 1.6f, 360.0f), 0);
+    a.add(sample(360.0f, 230.0f, 1.6f, 360.0f), 10000);  // 10 s at 360 W = 1 Wh
+    std::string v;
+    CHECK(a.values_json(EmDataOut{}, &v));
+    CHECK_EQ(nth_value(v, 0), std::string("1.0000"));
+  }
+  // --- non-finite fields are skipped (review cycle 1, NB 6) ---
+  {
+    MinuteAggregator a;
+    a.reset(EmDataOut{});
+    a.add(sample(NAN, NAN, NAN, INFINITY), 0);       // first sample entirely non-finite
+    a.add(sample(360.0f, 230.0f, 1.0f, 400.0f), 10000);  // nothing integrated over 0..10 s (held 0 W)
+    a.add(sample(NAN, 232.0f, NAN, NAN), 20000);     // 10 s at 360 W = 1 Wh
+    a.add(sample(-360.0f, NAN, 3.0f, 380.0f), 30000);  // 10 s at the held 360 W = 1 Wh
+    std::string v;
+    CHECK(a.values_json(EmDataOut{}, &v));
+    CHECK(v.find("null") == std::string::npos);
+    CHECK(v.find("nan") == std::string::npos);
+    CHECK_EQ(nth_value(v, 0), std::string("2.0000"));
+    CHECK_EQ(nth_value(v, 2), std::string("0.0000"));
+    CHECK_EQ(nth_value(v, 6), std::string("360.0"));    // max_act_power
+    CHECK_EQ(nth_value(v, 7), std::string("-360.0"));   // min_act_power
+    CHECK_EQ(nth_value(v, 8), std::string("400.0"));    // max_aprt_power
+    CHECK_EQ(nth_value(v, 9), std::string("380.0"));    // min_aprt_power
+    CHECK_EQ(nth_value(v, 12), std::string("231.000"));  // avg over the finite voltages
+    CHECK_EQ(nth_value(v, 15), std::string("2.000"));    // avg over the finite currents
+    // a field without any finite value in the window is null
+    MinuteAggregator b;
+    b.reset(EmDataOut{});
+    b.add(sample(NAN, 230.0f, 1.0f, 1.0f), 0);
+    CHECK(b.values_json(EmDataOut{}, &v));
+    CHECK_EQ(nth_value(v, 6), std::string("null"));
+    CHECK_EQ(nth_value(v, 0), std::string("0.0000"));
   }
 
   if (g_fail == 0)

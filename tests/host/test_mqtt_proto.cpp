@@ -3,6 +3,7 @@
 // Build + run: see PLAN_B4 V1.
 #include "em_model.h"
 #include "mqtt_proto.h"
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -104,6 +105,7 @@ int main() {
   CHECK_EQ(reply_topic("a/+/b"), std::string(""));
   CHECK_EQ(reply_topic("a/#"), std::string(""));
   CHECK_EQ(reply_topic(std::string(253, 'x')), std::string(""));
+  CHECK_EQ(reply_topic(std::string(252, 'x')), std::string(252, 'x') + "/rpc");  // exact boundary: 256 B topic
   // --- back-off ladder ---
   CHECK(backoff_ms(0) == 0);
   CHECK(backoff_ms(1) == 5000);
@@ -167,6 +169,17 @@ int main() {
     c.server = "h";
     c.topic_prefix = "a/#";
     CHECK_EQ(plan_connection(c, true, "d").err, std::string("invalid topic_prefix"));
+    c.topic_prefix = "a/+/b";
+    CHECK_EQ(plan_connection(c, true, "d").err, std::string("invalid topic_prefix"));
+    c.topic_prefix = std::string(201, 'p');
+    CHECK_EQ(plan_connection(c, true, "d").err, std::string("invalid topic_prefix"));
+    c.topic_prefix = std::string(200, 'p');
+    CHECK(plan_connection(c, true, "d").ok);
+    // empty client_id and empty device id -> no client id
+    c.client_id.clear();
+    c.topic_prefix = "ok";
+    CHECK_EQ(plan_connection(c, true, "").err, std::string("no client_id"));
+    c.client_id = "cid";
     // the reason never contains a config value
     c.topic_prefix = "ok";
     c.server = "secret-host:99999";
@@ -198,6 +211,40 @@ int main() {
     CHECK(a.feed("t2", 2, "xy", 2, 0, 2, &t, &p));
     CHECK_EQ(p, std::string("xy"));
     CHECK(a.dropped() == 3);
+    // a chunk that overruns the announced total -> dropped
+    CHECK(!a.feed("tp", 2, "abc", 3, 0, 5, &t, &p));
+    CHECK(!a.feed(nullptr, 0, "def", 3, 3, 5, &t, &p));
+    CHECK(a.dropped() == 4);
+    // zero-length message -> delivered with an empty payload
+    CHECK(a.feed("tz", 2, "", 0, 0, 0, &t, &p));
+    CHECK_EQ(t, std::string("tz"));
+    CHECK(p.empty());
+    CHECK(a.dropped() == 4);
+    // exactly max_total -> accepted
+    CHECK(a.feed("tm", 2, "0123456789abcdef", 16, 0, 16, &t, &p));
+    CHECK_EQ(p, std::string("0123456789abcdef"));
+  }
+  // --- MQTT_RX_MAX: a PutCode frame with 4096 code chars all escaped to 2 bytes fits ---
+  {
+    const std::string code(4096, '"');
+    std::string esc;
+    for (char ch : code) {
+      esc += '\\';
+      esc += ch;
+    }
+    const std::string frame = "{\"id\":1,\"src\":\"" + std::string(200, 's') +
+                              "\",\"method\":\"Script.PutCode\",\"params\":{\"id\":1,\"code\":\"" + esc +
+                              "\",\"append\":false}}";
+    CHECK(frame.size() <= MQTT_RX_MAX);
+    ChunkAssembler a(MQTT_RX_MAX);
+    std::string t, p;
+    bool done = false;
+    for (size_t off = 0; off < frame.size(); off += 1024) {
+      const size_t n = std::min<size_t>(1024, frame.size() - off);
+      done = a.feed(off == 0 ? "tp" : nullptr, off == 0 ? 2 : 0, frame.data() + off, n, off, frame.size(), &t, &p);
+    }
+    CHECK(done);
+    CHECK(p == frame);
   }
 
   // --- em:0 cadence (D1, Human decision 2026-12-07): fixed period, no value threshold ---

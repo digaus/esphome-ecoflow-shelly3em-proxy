@@ -13,6 +13,12 @@
 // Known limitations (PLAN_B4 L1/L2): a window without samples yields no record
 // (values_json() == false); without counters the energy is integrated with the
 // left-rectangle rule, so the pre-gap power is held across a gap between samples.
+// Window boundary: reset() keeps the last sample, and the first add() of the new
+// window integrates from it if the gap is <= 60 s (else that interval is skipped), so
+// the boundary interval counts in the new window and no energy is lost between windows.
+// Non-finite fields (NaN/inf) in a sample are skipped: they enter neither min/max/avg
+// nor the integration (the previous finite power is held). A field without any finite
+// value in the window is written as null.
 // No ESPHome / ESP-IDF includes: compiled on the host by tests/host/test_minute_agg.cpp.
 #include "em_model.h"
 
@@ -26,7 +32,8 @@ class MinuteAggregator {
   // Start a new window. `energy` = counters at the window start (valid=false: none).
   void reset(const EmDataOut &energy);
   // One accepted sample at monotonic time now_ms (main loop, from the meter's
-  // on-sample callback). Energy is integrated from power as a fallback.
+  // on-sample callback). Energy is integrated from power as a fallback; non-finite
+  // fields are skipped (see above).
   void add(const EmOut &e, uint32_t now_ms);
   size_t samples() const { return this->n_; }
   // The record's "values" array: "[[v0,...,v50]]". Energy per phase from the
@@ -36,11 +43,14 @@ class MinuteAggregator {
 
  protected:
   struct Ph {
-    float pmax, pmin, smax, smin, vmax, vmin, imax, imin;
+    float pmax, pmin, smax, smin, vmax, vmin, imax, imin;  // NaN = no finite value yet
     double vsum, isum, imp_wh, exp_wh;
+    uint32_t nv, ni;  // finite voltage / current values in vsum / isum
   };
   Ph ph_[3]{};
   size_t n_{0};
+  // Last sample (kept across reset() for the boundary interval).
+  bool has_prev_{false};
   uint32_t last_ms_{0};
   float last_p_[3]{};
   EmDataOut start_{};
