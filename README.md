@@ -147,14 +147,20 @@ shows `BLE off` while the stack is off. Only one `ef_pro3em_proxy` switch is
 allowed (config validation). The switch restores no state: `restore_mode`
 other than `DISABLED`, `restore_state` and `initial_state` are rejected; for BLE
 on from boot use `ble_mode: always`. If the BLE stack fails to start, the switch
-shows off. Switching BLE on is refused while the ESP's largest free memory block
-is too small for the Bluetooth stack (it would crash otherwise): the switch stays
-off (reload the page if the toggle still shows on); the Status text shows
-`BLE refused (low memory)` and the log says why; stop other memory users (cloud
-MQTT session, WebSocket clients) or restart, then switch it on again. With
-`ble_mode: always` the start at boot is not checked (plenty of memory is free
-right after boot); a later switch-on is. Right after a restart there is enough
-memory, so a switch-on is not refused. Do not combine the switch with your own `ble.enable` /
+shows off. Switching BLE on needs a large enough free memory block for the
+Bluetooth stack (it would crash otherwise). If the ESP's memory is too
+fragmented for it, which happens after BLE was switched on and off a few times
+or while the cloud MQTT session and WebSocket clients use memory, switching BLE
+on **restarts the ESP**: the log shows a warning with the memory numbers, the
+switch shows on, and about 1 s later the ESP restarts and comes up with BLE on
+(with the normal `ble_timeout`). The restart interrupts everything for a few
+seconds: meter data (HTTP, WebSocket, BLE RPC), the cloud MQTT session (it
+reconnects by itself) and the Home Assistant connection. If even the fresh start
+does not have enough memory, BLE stays off, the Status text shows
+`BLE refused (low memory)`, and the ESP does not restart again by itself;
+switching on is then refused until the next restart. With `ble_mode: always` the start at boot
+is not checked (plenty of memory is free right after boot); a later switch-on
+behaves as described. Do not combine the switch with your own `ble.enable` /
 `ble.disable` automations (the proxy follows them, but its timer then starts
 over).
 
@@ -291,6 +297,19 @@ drop it instead, send `MQTT.SetConfig` with `"enable":false` and the strings
 set to `null`. A config stored by a build without `mqtt_client:` (e.g. the Gen1
 or Home Assistant example) is not armed either: after switching to a build with
 `mqtt_client:`, send `MQTT.SetConfig` again.
+
+**While BLE is on, the virtual meter sends no live data notifications**
+(with `ble_mode: on_demand`, the default): from switching BLE on until it is
+off again there are no `em:0` / `emdata:0` notifications to the cloud and no
+`NotifyStatus` to WebSocket clients; requests (`EM.GetStatus`, `Shelly.GetStatus`
+over BLE, HTTP, WebSocket or MQTT) are still answered. Onboarding in the EcoFlow
+app needs only BLE and the cloud MQTT connection, and the ESP has too little
+memory for BLE, TLS and the full notification stream at the same time. Switch BLE
+off after onboarding (or let `ble_timeout` do it): the notifications resume at
+once. With `ble_timeout: 0s` they stay paused until you switch BLE off. With
+`ble_mode: always` nothing is paused. If memory runs low, single periodic
+notifications are skipped (log warning `… skipped for low memory`) instead of
+crashing the ESP.
 
 ### Data source: ESPHome / Home Assistant sensors (`sensors:`)
 
