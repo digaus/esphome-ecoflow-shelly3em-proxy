@@ -287,7 +287,8 @@ void MqttClientLink::apply_now_(bool keep_failures) {
     ESP_LOGI(TAG, "MQTT: client stopped (%s)", p.err.c_str());
     return;
   }
-  if (!this->cfg_.pass.empty() && (this->cfg_.ssl_ca.empty() || this->cfg_.ssl_ca == "*"))
+  // Once per config (not on every back-off re-APPLY after a drop): a config hint, not a per-connection event.
+  if (!keep_failures && !this->cfg_.pass.empty() && (this->cfg_.ssl_ca.empty() || this->cfg_.ssl_ca == "*"))
     ESP_LOGW(TAG, "MQTT: ssl_ca '%s' ignored: with a stored password the broker must present a certificate "
                   "of the EcoFlow CA",
              this->cfg_.ssl_ca.c_str());
@@ -421,14 +422,161 @@ void MqttClientLink::publish_em_(uint32_t now, const EmOut &e) {
   this->last_em_pub_ms_ = now;
 }
 
-// Task 4 stubs, replaced in Task 8.
+// ===========================================================================
+// RPC over MQTT + notifications + script heartbeat (main loop)
+// ===========================================================================
+// The ChunkAssembler limit (mqtt_proto.h) must hold a PutCode frame with the
+// largest script the slot accepts, or such a PutCode would get no reply at all.
+static_assert(MQTT_RX_MAX >= 2 * SCRIPT_MAX_CODE + 1024, "MQTT_RX_MAX too small for Script.PutCode");
+
 void MqttClientLink::on_message_(const std::string &topic, const std::string &payload) {
-  ESP_LOGD(TAG, "MQTT: message on %s (%u bytes) ignored (no RPC handling yet)", topic.c_str(),
-           (unsigned) payload.size());
+  if (topic != this->topics_.rpc || !this->cfg_.enable_rpc) {
+    ESP_LOGD(TAG, "MQTT: message on %s ignored", topic.c_str());
+    return;
+  }
+  // Raw (still escaped) src; reply_topic() rejects escapes, wildcards and empty src.
+  const std::string src = ef_pro3em_proxy::extract_str_raw(payload, "src");
+  const std::string reply = reply_topic(src);
+  if (reply.empty()) {
+    ESP_LOGW(TAG, "MQTT: RPC without a usable \"src\" dropped (%u bytes)", (unsigned) payload.size());
+    return;
+  }
+  // The method name is logged (V7b records the cloud's Script.* sequence); never params.
+  const std::string method = ef_pro3em_proxy::extract_str_raw(payload, "method");
+  ESP_LOGD(TAG, "MQTT: RPC %s via MQTT, reply to %s", method.c_str(), reply.c_str());
+  // Same dispatcher as BLE / HTTP / WS: backend methods (incl. Script.*), the base
+  // methods, 404. Its own DEBUG/VERBOSE logs redact "pass".
+  std::string resp = this->proxy_->dispatch_sync(payload);
+  if (resp.empty())
+    return;
+  this->publish_(reply, ef_pro3em_proxy::inject_dst(resp, src), 1, false);
 }
-void MqttClientLink::notify_tick_(uint32_t now) { this->em_tick_(now); }  // em:0 only (D1)
-void MqttClientLink::heartbeat_tick_(uint32_t /*now*/) {}
-void MqttClientLink::on_sample_() {}
+
+void MqttClientLink::on_sample_() {
+  // Every accepted sample, also unchanged re-publishes (B2 polls, B3 1 s heartbeat):
+  // the aggregate needs all of them. em:0 is time-driven (em_tick_(), D1), not
+  // sample-driven.
+  // Rotate the minute window first, so a sample that arrives after :00 but before the
+  // next loop() goes into the new minute, not the closing one.
+  const uint32_t now = millis();
+  this->minute_tick_(now);
+  this->agg_.add(this->meter_->current_em(), now);
+}
+
+void MqttClientLink::notify_tick_(uint32_t now) {
+  // 1) em:0 every em_notify_interval (D1; Task 4 code, unchanged).
+  this->em_tick_(now);
+  // 2) emdata:0 + NotifyEvent data record once per minute (real meter: at :00, capture).
+  this->minute_tick_(now);
+  // 3) script:1 running changes (capture 15:23:37.071 / packet_id 122, 125): one
+  //    NotifyStatus per change, also when a Stop and a Start were handled in the same
+  //    loop. The states alternate and end at s.running, so they can be replayed.
+  const ScriptSlot &s = this->meter_->script();
+  const uint32_t pending = s.transitions - this->script_transitions_seen_;
+  this->script_transitions_seen_ = s.transitions;
+  if (pending > 0 && this->notify_enabled_()) {
+    const uint32_t n = pending > 2 ? 2 : pending;  // older changes carry no extra information
+    for (uint32_t k = n; k-- > 0;) {
+      const bool running = (k % 2 == 0) ? s.running : !s.running;
+      this->publish_(this->topics_.events,
+                     notify_status_frame(this->meter_->device_id(), this->topics_.events_dst,
+                                         format_ts(this->unix_ms_()), "script:1", script_status_json(running)),
+                     1, false);
+    }
+  }
+}
+
+// Minute window rotation; called every loop (notify_tick_) and before each sample is
+// added (on_sample_), so the boundary is applied before the first sample of a new minute.
+void MqttClientLink::minute_tick_(uint32_t now) {
+  const int64_t ms = this->unix_ms_();
+  if (ms >= 0) {
+    const int64_t minute = (ms / 1000) / 60 * 60;
+    if (this->minute_ < 0) {
+      this->minute_ = minute;  // first synced (partial) minute
+      this->agg_.reset(this->meter_->current_emdata());
+    } else if (minute != this->minute_) {
+      this->close_minute_(this->minute_, ms);
+      this->minute_ = minute;
+      this->agg_.reset(this->meter_->current_emdata());
+    }
+  } else if (now - this->window_t0_ms_ >= 60000) {
+    this->close_minute_(-1, -1);  // clock not synced: emdata status only, no data record
+    this->window_t0_ms_ = now;
+    this->agg_.reset(this->meter_->current_emdata());
+  }
+}
+
+void MqttClientLink::close_minute_(int64_t minute_start, int64_t unix_ms) {
+  if (!this->notify_enabled_())
+    return;
+  if (this->em_quiet_())
+    return;  // Task 5b: no em data while BLE is in use (the window still rotates)
+  if (!this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block()))
+    return;  // Task 5b: one check for both frames
+  const std::string &src = this->meter_->device_id();
+  const std::string ts = format_ts(unix_ms);
+  const EmDataOut &d = this->meter_->current_emdata();
+  if (d.valid)
+    this->publish_(this->topics_.events,
+                   notify_status_frame(src, this->topics_.events_dst, ts, "emdata:0", emdata_notify_json(d)), 1, false);
+  std::string values;
+  // No record for a minute without samples (PLAN_B4 limitation L1).
+  if (minute_start >= 0 && this->agg_.values_json(d, &values))
+    this->publish_(this->topics_.events,
+                   notify_event_frame(src, this->topics_.events_dst, ts,
+                                      "[" + emdata_data_event_json(minute_start, values) + "]"),
+                   1, false);
+}
+
+const std::string &MqttClientLink::device_info_() {
+  if (this->device_info_cache_.empty()) {
+    // The base's Shelly.GetDeviceInfo answer (what BLE/LAN clients see); fixed identity.
+    const std::string resp =
+        this->proxy_->dispatch_sync("{\"id\":0,\"src\":\"ef_mqtt\",\"method\":\"Shelly.GetDeviceInfo\"}");
+    auto r = ef_pro3em_proxy::extract_raw_value(resp, "result");
+    this->device_info_cache_ = r ? *r : std::string("null");
+  }
+  return this->device_info_cache_;
+}
+
+void MqttClientLink::heartbeat_tick_(uint32_t now) {
+  // Emulates the cloud-installed script: Timer.set(<interval>, true, ...) publishing
+  // the deviceInfo/wifiConfig heartbeat with QoS 0 to the topic in its code.
+  const ScriptSlot &s = this->meter_->script();
+  const bool active = s.running && s.hb.ok;
+  if (!active) {
+    if (this->hb_active_)
+      ESP_LOGI(TAG, "MQTT: script heartbeat stopped");
+    this->hb_active_ = false;
+    if (s.running && s.starts != this->hb_starts_seen_) {
+      this->hb_starts_seen_ = s.starts;
+      ESP_LOGW(TAG, "MQTT: Script.Start: code not understood (no Timer.set/MQTT.publish found), no heartbeat");
+    }
+    return;
+  }
+  if (!this->hb_active_ || s.starts != this->hb_starts_seen_) {
+    // (Re)started: first publish one interval after Script.Start (capture: 2.03 s / 180.04 s).
+    this->hb_active_ = true;
+    this->hb_starts_seen_ = s.starts;
+    this->hb_last_ms_ = now;
+    ESP_LOGI(TAG, "MQTT: script heartbeat every %u ms to %s", (unsigned) s.hb.interval_ms, s.hb.topic.c_str());
+    if (!s.hb.known_shape)
+      ESP_LOGW(TAG, "MQTT: the script differs from the captured EcoFlow heartbeat script; emulating the captured "
+                    "payload anyway");
+    return;
+  }
+  if (now - this->hb_last_ms_ < s.hb.interval_ms)
+    return;
+  this->hb_last_ms_ = now;
+  if (!this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block()))
+    return;  // Task 5b (hb_last_ms_ already advanced: next try one interval later)
+  // The real script publishes into a disconnected client too; that message is lost (publish_ drops it).
+  this->publish_(s.hb.topic,
+                 heartbeat_payload_json(this->meter_->device_id(), this->device_info_(), this->proxy_->advertised_name(),
+                                        this->sta_ssid_()),
+                 0, false);
+}
 
 // ===========================================================================
 // tx task: the only caller of esp-mqtt APIs
