@@ -58,6 +58,15 @@ std::string reply_topic(const std::string &src_raw);
 // policy is unknown; capped so a broker outage does not hammer it).
 uint32_t backoff_ms(uint32_t failures);
 
+// A session must stay up this long before its end resets the back-off ladder
+// (D5, Human decision 2026-12-08): a broker that accepts and then drops the session
+// (throttling, client-id takeover) climbs the ladder instead of a 5 s TLS loop.
+static constexpr uint32_t MIN_STABLE_SESSION_MS = 60000;
+// Failure count after a disconnect: a failed attempt (session_was_up = false) or
+// the end of a session that was up for session_up_ms (millis() difference, computed
+// with uint32_t wrap-around by the caller). Saturates at UINT32_MAX.
+uint32_t failures_after_disconnect(uint32_t failures, bool session_was_up, uint32_t session_up_ms);
+
 // Reassembles esp-mqtt MQTT_EVENT_DATA chunks (one message may arrive as
 // several events: offset/total). Messages larger than max_total are dropped.
 class ChunkAssembler {

@@ -11,7 +11,8 @@ the length is logged) and the will on an abrupt close. A raw-socket case covers
 --refuse-rc (CONNACK rc, no will), --drop-after (drop event, then the will),
 PINGREQ, a >= 16 KB client publish (3-byte remaining length, checked by the logged
 len) and malformed input (5-byte remaining length, non-UTF-8 client id -> an
-"error" line). Prints ALL TESTS PASSED.
+"error" line). Direct probes of redact_text() cover the regex fallback (unterminated
+and once/twice-escaped pass values in non-JSON text). Prints ALL TESTS PASSED.
 """
 import json
 import os
@@ -236,7 +237,30 @@ def run_drop(tmp):
     assert will["topic"] == PREFIX + "/online" and will["payload"] == "false" and will["retain"]
 
 
+def run_redact_probes():
+    """Regex fallback of redact_text() on payloads that do not parse as JSON: an
+    unterminated pass value (plain and escaped) is redacted to the end of the text, and
+    the once- and twice-escaped forms (JSON string inside JSON inside JSON) are matched."""
+    sys.path.insert(0, HERE)
+    import fake_mqtt_broker as broker
+    lvl1 = json.dumps(json.dumps({"pass": "Lvl1ab\"c"}))[1:-1]
+    lvl2 = json.dumps(json.dumps(json.dumps({"pass": "Lvl2xyz"})))[1:-1]
+    probes = [
+        ('{"pass":"Trunc999', "Trunc999", '{"pass":"<redacted 8 bytes>"'),
+        ('junk \\"pass\\":\\"EscTrunc', "EscTrunc", None),
+        ('junk \\\\\\"pass\\\\\\":\\\\\\"DblTrunc', "DblTrunc", None),
+        ("junk " + lvl1 + " tail", "Lvl1ab", "<redacted 8 bytes>"),
+        ("junk " + lvl2 + " tail", "Lvl2xyz", "<redacted 7 bytes>"),
+    ]
+    for text, secret, expect in probes:
+        out = broker.redact_text(text)
+        assert secret not in out, "secret leaked: %r -> %r" % (text, out)
+        assert expect is None or expect in out, (text, out)
+    assert broker.redact_text('{"pass":null}') == '{"pass":null}'
+
+
 def main():
+    run_redact_probes()
     with tempfile.TemporaryDirectory() as tmp:
         run_case(tmp, tls=False)
         run_case(tmp, tls=True)

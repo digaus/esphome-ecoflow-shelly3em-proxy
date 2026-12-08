@@ -113,6 +113,26 @@ int main() {
   CHECK(backoff_ms(6) == 160000);
   CHECK(backoff_ms(7) == 300000);
   CHECK(backoff_ms(1000) == 300000);
+  // --- back-off reset only after a stable session (D5, Human decision 2026-12-08) ---
+  CHECK(MIN_STABLE_SESSION_MS == 60000);
+  CHECK(failures_after_disconnect(0, false, 0) == 1);           // first failed attempt
+  CHECK(failures_after_disconnect(3, false, 999999) == 4);      // failed attempt: up time ignored
+  CHECK(failures_after_disconnect(0, true, 10000) == 1);        // fresh client, up 10 s, drop
+  CHECK(failures_after_disconnect(3, true, 10000) == 4);        // up 10 s then drop: ladder continues
+  CHECK(backoff_ms(failures_after_disconnect(3, true, 10000)) == 40000);
+  CHECK(failures_after_disconnect(3, true, 59999) == 4);        // just below the threshold
+  CHECK(failures_after_disconnect(3, true, 60000) == 1);        // exactly 60 s: stable
+  CHECK(failures_after_disconnect(6, true, 61000) == 1);        // up 61 s then drop: reset -> 5 s
+  CHECK(backoff_ms(failures_after_disconnect(6, true, 61000)) == 5000);
+  CHECK(failures_after_disconnect(UINT32_MAX, false, 0) == UINT32_MAX);  // saturates
+  {
+    // millis() wrap between connect and drop: the caller's uint32_t difference stays correct
+    const uint32_t connected_at = 0xFFFFF000u;
+    const uint32_t up61 = connected_at + 61000u;  // wrapped
+    const uint32_t up10 = connected_at + 10000u;  // wrapped
+    CHECK(failures_after_disconnect(5, true, up61 - connected_at) == 1);
+    CHECK(failures_after_disconnect(5, true, up10 - connected_at) == 6);
+  }
 
   // --- plan_connection: security contract ---
   {

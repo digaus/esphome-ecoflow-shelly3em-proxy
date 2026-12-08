@@ -112,6 +112,12 @@ uint32_t backoff_ms(uint32_t failures) {
   return 5000u << (failures - 1);  // 5, 10, 20, 40, 80, 160 s
 }
 
+uint32_t failures_after_disconnect(uint32_t failures, bool session_was_up, uint32_t session_up_ms) {
+  if (session_was_up && session_up_ms >= MIN_STABLE_SESSION_MS)
+    failures = 0;  // a stable session ended: the ladder starts again
+  return failures == UINT32_MAX ? failures : failures + 1;
+}
+
 bool ChunkAssembler::feed(const char *topic, size_t topic_len, const char *data, size_t len, size_t offset,
                           size_t total, std::string *topic_out, std::string *payload_out) {
   if (offset == 0) {

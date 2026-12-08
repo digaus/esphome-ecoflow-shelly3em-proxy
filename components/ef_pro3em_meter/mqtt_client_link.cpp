@@ -25,6 +25,19 @@ static constexpr uint32_t TX_TASK_STACK = 4096;
 static constexpr int MQTT_BUFFER_SIZE = 2048;     // in + out buffer each; larger messages arrive in chunks
 static constexpr int MQTT_TASK_STACK = 6144;      // esp-mqtt default (mqtt_config.h MQTT_TASK_STACK)
 static constexpr uint64_t MQTT_OUTBOX_LIMIT = 4096;
+// QoS 1 re-send of an un-acked publish inside a session: well above the em:0 period,
+// so a slow PUBACK (> 1 s, esp-mqtt default) does not double the 1 Hz em:0 stream.
+static constexpr int MQTT_RETRANSMIT_TIMEOUT_MS = 10000;
+// With auto-reconnect off this only sets how long esp-mqtt's task sleeps per turn in
+// WAIT_RECONNECT (half of it, mqtt_client.c:1829-1831). esp_mqtt_client_destroy waits
+// for that sleep to end, so it bounds how long a re-APPLY after a drop blocks the tx
+// task (default 10 s -> up to 5 s; here up to 0.5 s).
+static constexpr int MQTT_RECONNECT_POLL_MS = 1000;
+// Inbound messages queued in rx_q_ (topic + payload bytes), on top of the one the
+// assembler is building: messages over the budget are dropped (counted in dropped_).
+// >= one maximal message, so a single message always fits an empty queue.
+static constexpr uint32_t RX_BYTE_BUDGET = 12 * 1024;
+static_assert(RX_BYTE_BUDGET >= MQTT_RX_MAX + 1024, "one maximal message + topic must fit the rx budget");
 static constexpr uint32_t DROP_LOG_INTERVAL_MS = 60000;
 static constexpr time_t MIN_VALID_UNIXTIME = 1704067200;  // same rule as the meter (2024-01-01)
 
@@ -112,6 +125,8 @@ void MqttClientLink::loop() {
   for (int n = 0; n < 8 && xQueueReceive(this->rx_q_, &rx, 0) == pdTRUE; n++) {
     if (rx == nullptr)
       continue;
+    if (rx->bytes > 0)
+      this->rx_bytes_.fetch_sub(rx->bytes);  // consumed (or stale): frees the rx byte budget
     if (rx->gen == this->gen_) {  // events of a replaced client are ignored
       switch (rx->kind) {
         case RxKind::REFUSED:
@@ -167,8 +182,8 @@ void MqttClientLink::loop() {
   if (this->plan_.ok && !this->up_ && this->retry_armed_ && wifi &&
       static_cast<int32_t>(now - this->retry_at_) >= 0) {
     if (this->reapply_on_retry_) {
-      this->reapply_on_retry_ = false;
-      this->retry_armed_ = false;
+      // A session drop or a failed init: fresh client (drops esp-mqtt's outbox, D4).
+      // apply_now_ clears retry_armed_ / reapply_on_retry_ once the APPLY is queued.
       this->apply_now_(/*keep_failures=*/true);
     } else {
       auto *it = new TxItem();
@@ -242,7 +257,10 @@ void MqttClientLink::apply_now_(bool keep_failures) {
     it->pass = this->cfg_.pass;
   }
   if (!this->post_tx_(it)) {
-    this->apply_pending_ = true;  // queue full: retried on the next loop
+    // Queue full: retried on the next loop (a back-off re-APPLY stays armed and keeps
+    // its failure count; anything else re-runs as a pending config apply).
+    if (!keep_failures)
+      this->apply_pending_ = true;
     return;
   }
   this->apply_pending_ = false;
@@ -259,6 +277,7 @@ void MqttClientLink::apply_now_(bool keep_failures) {
     this->last_error_.clear();
   }
   this->retry_armed_ = false;
+  this->reapply_on_retry_ = false;
   this->device_info_cache_.clear();
   if (!p.ok) {
     ESP_LOGI(TAG, "MQTT: client stopped (%s)", p.err.c_str());
@@ -276,7 +295,7 @@ void MqttClientLink::apply_now_(bool keep_failures) {
 
 void MqttClientLink::on_connected_(uint32_t now) {
   this->up_ = true;
-  this->failures_ = 0;
+  this->connected_at_ = now;  // failures_ is reset only if this session stays up (D5, on_disconnected_)
   this->retry_armed_ = false;
   this->last_error_.clear();
   ESP_LOGI(TAG, "MQTT: connected to %s:%u", this->plan_.host.c_str(), (unsigned) this->plan_.port);
@@ -299,11 +318,20 @@ void MqttClientLink::on_connected_(uint32_t now) {
 }
 
 void MqttClientLink::on_disconnected_(uint32_t now) {
-  if (this->up_)
+  const bool was_up = this->up_;
+  if (was_up) {
     ESP_LOGW(TAG, "MQTT: disconnected");
+    // The session's un-acked QoS 1 publishes stay in esp-mqtt's outbox across a
+    // RECONNECT (abort_connection keeps it) and would be re-sent with their old ts:
+    // the retry re-creates the client instead (destroy frees the outbox, D4). A failed
+    // attempt keeps RECONNECT: nothing was published since the last fresh client.
+    this->reapply_on_retry_ = true;
+  }
   this->up_ = false;
   this->sub_pending_ = false;
-  this->failures_++;
+  // D5 (Human decision 2026-12-08): only a session that stayed up >= MIN_STABLE_SESSION_MS
+  // resets the ladder; a shorter one (throttling, takeover) keeps climbing it.
+  this->failures_ = failures_after_disconnect(this->failures_, was_up, now - this->connected_at_);
   this->retry_at_ = now + backoff_ms(this->failures_);
   this->retry_armed_ = true;
 }
@@ -455,12 +483,14 @@ void MqttClientLink::tx_apply_(TxItem *it) {
   c.session.keepalive = 60;
   c.session.disable_clean_session = false;
   c.session.protocol_ver = MQTT_PROTOCOL_V_3_1_1;
+  c.session.message_retransmit_timeout = MQTT_RETRANSMIT_TIMEOUT_MS;
   c.session.last_will.topic = this->active_will_.c_str();
   c.session.last_will.msg = "false";
   c.session.last_will.msg_len = 5;
   c.session.last_will.qos = 0;
   c.session.last_will.retain = 1;
   c.network.disable_auto_reconnect = true;  // the main loop drives reconnects (back-off, WiFi gating)
+  c.network.reconnect_timeout_ms = MQTT_RECONNECT_POLL_MS;
   c.buffer.size = MQTT_BUFFER_SIZE;
   c.task.stack_size = MQTT_TASK_STACK;
   c.outbox.limit = MQTT_OUTBOX_LIMIT;
@@ -522,10 +552,19 @@ void MqttClientLink::mqtt_event_(void *arg, esp_event_base_t /*base*/, int32_t e
       if (self->assembler_.feed(ev->topic, ev->topic_len > 0 ? static_cast<size_t>(ev->topic_len) : 0, ev->data,
                                 static_cast<size_t>(ev->data_len), static_cast<size_t>(ev->current_data_offset),
                                 static_cast<size_t>(ev->total_data_len), &topic, &payload)) {
+        // Byte budget before the RxItem: bounds the queued inbound heap. Dispatches never
+        // overlap (MQTT_API_LOCK) and loop() only subtracts, so load-then-add is safe.
+        const size_t bytes = topic.size() + payload.size();
+        if (self->rx_bytes_.load() + bytes > RX_BYTE_BUDGET) {
+          self->dropped_++;
+          return;
+        }
         rx = new RxItem();
         rx->kind = RxKind::MESSAGE;
+        rx->bytes = static_cast<uint32_t>(bytes);
         rx->topic = std::move(topic);
         rx->payload = std::move(payload);
+        self->rx_bytes_.fetch_add(rx->bytes);
       }
       break;
     }
@@ -538,6 +577,8 @@ void MqttClientLink::mqtt_event_(void *arg, esp_event_base_t /*base*/, int32_t e
   // Messages are dropped first (RPC bursts); RX_RESERVED slots stay free for error details.
   if ((rx->kind == RxKind::MESSAGE && uxQueueSpacesAvailable(self->rx_q_) <= RX_RESERVED) ||
       xQueueSend(self->rx_q_, &rx, 0) != pdTRUE) {
+    if (rx->bytes > 0)
+      self->rx_bytes_.fetch_sub(rx->bytes);
     delete rx;
     self->dropped_++;
     return;

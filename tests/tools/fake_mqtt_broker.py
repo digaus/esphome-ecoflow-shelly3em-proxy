@@ -10,7 +10,6 @@ logs every packet as one JSON line, and can inject cloud RPC requests
 value of any JSON key containing "pass" (also nested, and inside JSON strings that
 are themselves JSON) are never logged in cleartext: only their length is logged
 (no hash: an unsalted hash prefix would help a dictionary attack on the log).
-Requires Python >= 3.11 (possessive regex quantifiers in the escaped-form fallback).
 
   fake_mqtt_broker.py --listen 0.0.0.0:8893 [--cert C --key K] --out log.jsonl
                       [--inject steps.jsonl] [--drop-after S] [--refuse-rc N]
@@ -29,16 +28,20 @@ import ssl
 import sys
 
 # Fallback patterns for payloads that do not parse as JSON (truncated, binary, ...):
-# a "pass"-like key with a string or number value, plain and in the once-escaped form
-# of a JSON string inside JSON (\"pass\":\"...\"). In the escaped form a quote inside
-# the value is a run of >= 2 backslashes + '"'; the value ends at exactly one
-# backslash + '"' (possessive quantifiers, so a backslash run is never split). Values
-# that are already a placeholder are left alone.
+# a "pass"-like key with a string or number value. PASS_RE: the plain form; a string
+# value without a closing quote (truncated payload) is redacted to the end of the text.
+# PASS_ESC_RE: the escaped form of a JSON string inside JSON, at any depth (\"pass\":
+# \"...\" once escaped, \\\"pass\\\":\\\"...\\\" twice, ...): the key's
+# backslash run (\2) is the escape level; the value ends at the next quote preceded by
+# exactly that run (a deeper, longer run is part of the value) or at the end of the text.
+# A value ending in a literal backslash makes the match run on to a later terminator:
+# over-redaction, fail-safe. Values that are already a placeholder are left alone.
 PASS_RE = re.compile(
-    r'("[^"\\]*pass[^"\\]*"\s*:\s*)("(?!<redacted \d+ bytes>")(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*)', re.I)
+    r'("[^"\\]*pass[^"\\]*"\s*:\s*)'
+    r'("(?!<redacted \d+ bytes>")(?:[^"\\]|\\.)*"|"(?:[^"\\]|\\.)*\\?\Z|-?[0-9][0-9.eE+-]*)', re.I | re.S)
 PASS_ESC_RE = re.compile(
-    r'(\\"[^"\\]*pass[^"\\]*\\"\s*:\s*\\")(?!<redacted \d+ bytes>\\")'
-    r'((?:[^"\\]|(?:\\){2,}+"|(?:\\)++[^"\\])*+)(\\")', re.I)
+    r'((?<!\\)(\\+)"[^"\\]*pass[^"\\]*\2"\s*:\s*\2")(?!<redacted \d+ bytes>\\+")'
+    r'(.*?)((?<!\\)\2"|\Z)', re.I | re.S)
 
 
 def now_ts():
@@ -81,10 +84,13 @@ def _redact_obj(o):
     return o, False
 
 
-def _esc_len(v):
-    """Length of the decoded value of the escaped-form fallback (2x unescaped)."""
+def _esc_len(v, run):
+    """Length of the decoded value of the escaped-form fallback: a key run of 2^n - 1
+    backslashes is escape level n, the value is unescaped n + 1 times."""
     try:
-        return len(json.loads('"%s"' % json.loads('"%s"' % v)).encode())
+        for _ in range((len(run) + 1).bit_length()):
+            v = json.loads('"%s"' % v)
+        return len(v.encode())
     except ValueError:
         return len(v.encode())
 
@@ -92,12 +98,12 @@ def _esc_len(v):
 def _str_len(v):
     try:
         return len(json.loads(v).encode()) if v.startswith('"') else len(v.encode())
-    except ValueError:
-        return len(v.encode())
+    except ValueError:  # unterminated (truncated) string: without its opening quote
+        return len(v[1:].encode()) if v.startswith('"') else len(v.encode())
 
 
 def _redact_str_fallback(t):
-    t2 = PASS_ESC_RE.sub(lambda m: m.group(1) + redact(_esc_len(m.group(2))) + m.group(3), t)
+    t2 = PASS_ESC_RE.sub(lambda m: m.group(1) + redact(_esc_len(m.group(3), m.group(2))) + (m.group(4) or m.group(2) + '"'), t)
     t2 = PASS_RE.sub(lambda m: m.group(1) + '"' + redact(_str_len(m.group(2))) + '"', t2)
     return t2, t2 != t
 

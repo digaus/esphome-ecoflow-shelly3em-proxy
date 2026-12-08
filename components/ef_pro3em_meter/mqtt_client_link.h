@@ -88,6 +88,7 @@ class MqttClientLink : public Component, public MqttLink {
     // code2 = socket errno, code3 = esp_tls_stack_err (mbedTLS), code4 = esp_tls_cert_verify_flags
     // (always 0 in this build: KEEP_PEER_CERTIFICATE is off; logged only, never relied on).
     int code{0}, code2{0}, code3{0}, code4{0};
+    uint32_t bytes{0};  // MESSAGE: topic + payload bytes counted in rx_bytes_ (0 otherwise)
     std::string topic, payload;
   };
 
@@ -135,8 +136,9 @@ class MqttClientLink : public Component, public MqttLink {
   bool sub_pending_{false};       // SUBSCRIBE <prefix>/rpc not yet queued (tx queue was full)
   uint32_t seen_conn_{0}, seen_disc_{0};  // conn_events_ / disc_events_ already handled (this generation)
   uint32_t failures_{0};
+  uint32_t connected_at_{0};      // millis() of the last on_connected_ (D5 stable-session check)
   bool retry_armed_{false};
-  bool reapply_on_retry_{false};  // client init failed: re-APPLY instead of RECONNECT
+  bool reapply_on_retry_{false};  // session dropped or client init failed: re-APPLY instead of RECONNECT
   uint32_t retry_at_{0};
   std::string last_error_;
   uint32_t drop_log_at_{0};
@@ -163,7 +165,8 @@ class MqttClientLink : public Component, public MqttLink {
   std::atomic<uint32_t> conn_events_{0};  // MQTT_EVENT_CONNECTED count
   std::atomic<uint32_t> disc_events_{0};  // MQTT_EVENT_DISCONNECTED count (also failed attempts)
   std::atomic<bool> init_failed_{false};  // client init/start failed (tx task)
-  std::atomic<uint32_t> dropped_{0};      // tx queue full, publish failed, rx queue full
+  std::atomic<uint32_t> dropped_{0};      // tx queue full, publish failed, rx queue full / byte budget
+  std::atomic<uint32_t> rx_bytes_{0};     // bytes of MESSAGE items in rx_q_ (mqtt task adds, loop() subtracts)
   std::atomic<uint32_t> mqtt_stack_hwm_{0};  // lowest stack high-water mark seen in esp-mqtt's task (bytes)
 
   // ---- tx task only ----
