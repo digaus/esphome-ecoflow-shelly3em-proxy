@@ -46,7 +46,7 @@ touched.
 | Shelly `3EM Gen3` (`/rpc`) | ✅ working |
 | Shelly `Pro 3EM Gen4` incl. `-120` / `-400` / `-3CT63` variants (`/rpc`) | 🧪 expected to work, untested |
 | Shelly `3EM-63 Gen4` / `3EM-63 Slim Gen4` (`/rpc`) | 🧪 expected to work, untested |
-| Shelly `3EM` **Gen1** (ESP8266, legacy REST, no `/rpc`) | ⛔ not supported — see *Roadmap* |
+| Shelly `3EM` **Gen1** (ESP8266, legacy REST, no `/rpc`) | 🧪 as data source of the virtual meter (`ef_pro3em_meter: shelly_gen1:`), not forwardable — see *Virtual meter* |
 
 Gen4 meters speak the same `/rpc` API family as Gen2/Gen3 and are picked up by
 the generic `3EM` mDNS filter, so no code changes are required. They have not
@@ -235,10 +235,11 @@ EcoFlow app (BLE) and LAN clients (HTTP/WebSocket, `lan_mode: proxy`) from its
 own `em:0` / `emdata:0` values. BLE is on demand here too (BLE switch, see above). No mDNS discovery, no target select, no
 forwarding.
 
-**Status:** core only. There is no real data source yet: the example feeds a
-fixed test sample from a lambda (`id(virt_meter).publish_sample(...)`, behind
-the "Test Feed" switch). Data sources (Shelly 3EM Gen1, Home Assistant sensors)
-and an MQTT connection to the EcoFlow cloud are planned.
+**Status:** preview. Data source: Shelly 3EM **Gen1** over HTTP
+(`shelly_gen1:`, see below). The example `ef-pro3em-meter.yaml` feeds a fixed
+test sample from a lambda (`id(virt_meter).publish_sample(...)`, behind the
+"Test Feed" switch). Home Assistant sensors and an MQTT connection to the
+EcoFlow cloud are planned.
 
 **EcoFlow onboarding cannot complete yet:** the app stores the MQTT credentials
 via `MQTT.SetConfig` (they are persisted on the ESP), but `MQTT.GetStatus`
@@ -268,6 +269,48 @@ the ESP's flash (NVS) and is never logged or returned by `MQTT.GetConfig`. Like
 the LAN RPC in general, `MQTT.SetConfig` has no authentication: any client on
 your LAN can overwrite the stored credentials.
 
+### Data source: Shelly 3EM Gen1 (`shelly_gen1`)
+
+The virtual meter can mirror a Shelly 3EM **Gen1** (the ESP8266 model without
+`/rpc` and Bluetooth): the ESP polls the Gen1's HTTP `GET /status` and serves
+its three phases (power, voltage, current, power factor, energy counters) as
+the Pro3EM's `em:0` / `emdata:0`. See `ef-pro3em-meter-gen1.yaml`.
+
+```yaml
+ef_pro3em_meter:
+  id: virt_meter
+  shelly_gen1:
+    host: 192.0.2.10        # IPv4 of the Gen1 (no hostnames)
+    # port: 80
+    # update_interval: 2s   # update_interval + timeout < stale_timeout
+    # timeout: 3s           # whole request
+    # username: admin       # only if login is enabled on the Gen1
+    # password: !secret gen1_password
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `host` | – (required) | IPv4 address of the Gen1. Give it a fixed address (DHCP reservation) |
+| `port` | `80` | HTTP port |
+| `update_interval` | `2s` | poll period (min 500 ms) |
+| `timeout` | `3s` | limit for one request (connect + send + receive), 0.5–10 s. `update_interval + timeout` must be shorter than `stale_timeout` |
+| `username` / `password` | – | HTTP Basic auth, only if login is enabled on the Gen1 (both or neither) |
+
+Mapping: `emeters[0..2]` → phases a, b, c. `power` → active power (sign
+passed through: positive = import), `voltage`, `current`, `pf` (served as
+`|pf|`), `total` / `total_returned` (Wh) → energy counters. The Gen1 reports no
+frequency, so the `frequency` option is served. Apparent power is V·I.
+
+- A poll fails if the Gen1 is unreachable, answers with an HTTP error (401:
+  wrong or missing credentials), does not list exactly three `emeters`, or any
+  phase reports `is_valid: false`. A failed poll is logged once and counted; the
+  served values only change once no valid poll arrived for `stale_timeout`
+  (then the `on_stale` policy applies).
+- Nothing is polled while the ESP's WiFi is down.
+- **Security:** `password` is compiled into the firmware (like the WiFi
+  password) and sent as HTTP Basic auth over plain HTTP on your LAN (the
+  authentication the Gen1 API documents). It is never logged.
+
 ## Repository layout
 
 ```
@@ -275,17 +318,16 @@ components/ef_pro3em_proxy/   the external component (Python config + C++)
 components/ef_pro3em_meter/   virtual meter backend (preview)
 ef-pro3em-proxy.yaml          complete example / reference config (forwarding proxy)
 ef-pro3em-meter.yaml          example config for the virtual meter
+ef-pro3em-meter-gen1.yaml     virtual meter fed by a Shelly 3EM Gen1
 tests/host/                   host-side unit tests (plain C++, no framework)
+tests/fake_gen1/              stdlib fake Shelly 3EM Gen1 for tests
 ```
 
 ## Roadmap / Enhancement ideas
 
-- **Gen1 Shelly 3EM support (permanent translator proxy).** The Gen1 3EM
-  (ESP8266) has no `/rpc` endpoint, no Bluetooth, and only the legacy REST API
-  (`/status`, `/emeter/N`, `/settings`) plus CoIoT/MQTT. Supporting it would
-  require a *translator* layer (REST → Shelly-RPC JSON) rather than the current
-  transparent forwarder, and the ESP32 would have to stay permanently inline as
-  the proxy. Not yet implemented.
+- **Gen1 Shelly 3EM: forwarding mode.** The Gen1 3EM is supported as a data
+  source of the virtual meter (see *Virtual meter*). Forwarding to it is not
+  possible: it has no `/rpc` endpoint and no Bluetooth.
 
 ## Credits
 
