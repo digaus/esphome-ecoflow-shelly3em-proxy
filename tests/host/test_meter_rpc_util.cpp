@@ -246,6 +246,11 @@ int main() {
     CHECK(r.enable);  // the config itself is kept (MQTT.GetConfig reports it)
     CHECK_EQ(r.server, std::string("mqtt-e.ecoflow.com:8893"));
     CHECK_EQ(r.pass, std::string("S3cretXYZ"));
+    // MQTT.SetConfig arms only with a client; a build without one keeps the flag as it is
+    CHECK(mqtt_next_armed(true, false));
+    CHECK(mqtt_next_armed(true, true));
+    CHECK(!mqtt_next_armed(false, false));
+    CHECK(mqtt_next_armed(false, true));
   }
 
   // --- WiFi ---

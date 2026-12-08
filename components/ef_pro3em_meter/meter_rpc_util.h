@@ -20,11 +20,17 @@ struct MqttConfig {
   std::string server, client_id, user, pass, topic_prefix, ssl_ca;
   bool rpc_ntf = true, status_ntf = false, use_client_cert = false, enable_rpc = true, enable_control = true;
   // Not a Shelly key (never parsed from MQTT.SetConfig, never in MQTT.GetConfig).
-  // true once an MQTT.SetConfig was stored by firmware with the B4 client; a record
-  // written before (flags bit 6 = 0) loads as false and the client does not connect
-  // (PLAN_B4 Task 5a, Human decision 2026-12-08). Fail closed by default.
+  // true once an MQTT.SetConfig was stored by a build with the MQTT client
+  // (`mqtt_client:`, B4 or later); a record written by older firmware or by a build
+  // without `mqtt_client:` (flags bit 6 = 0) loads as false and the client does not
+  // connect (PLAN_B4 Task 5a, Human decision 2026-12-08). Fail closed by default.
   bool armed = false;
 };
+
+// armed flag of a config that MQTT.SetConfig is about to store: armed only by a
+// build with the MQTT client (has_client); a build without it keeps prev_armed
+// (never arms, never disarms). PLAN_B4 Task 5a, code review cycle 2 NB1 (a).
+bool mqtt_next_armed(bool has_client, bool prev_armed);
 
 // Flash (NVS) layout. Bump MQTT_PREF_VERSION when the layout changes (a new flag bit in a
 // formerly-zero position is not a layout change).

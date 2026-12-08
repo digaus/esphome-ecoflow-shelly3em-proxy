@@ -197,6 +197,8 @@ bool mqtt_to_pref(const MqttConfig &c, const std::string &identity_mac, MqttPref
   return true;
 }
 
+bool mqtt_next_armed(bool has_client, bool prev_armed) { return has_client || prev_armed; }
+
 bool mqtt_from_pref(const MqttPref &p, MqttConfig *out, std::string *identity_mac) {
   if (p.version != MQTT_PREF_VERSION)
     return false;

@@ -55,7 +55,7 @@ ConnPlan plan_connection(const MqttConfig &c, bool allow_insecure, const std::st
     p.err = "disabled";
     return p;
   }
-  if (!c.armed) {  // stored before B4 (PLAN_B4 Task 5a): kept, but never used to connect
+  if (!c.armed) {  // stored before B4 or without a client (PLAN_B4 Task 5a): kept, never used to connect
     p.err = "not armed";
     return p;
   }

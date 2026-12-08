@@ -295,7 +295,9 @@ std::string EfPro3emMeter::rpc_mqtt_set_config_(const Call &c) {
     ESP_LOGW(TAG, "MQTT.SetConfig rejected: %s", err.c_str());  // err never contains request values
     return error_envelope(c.id_tok, this->src_(), rc, err);
   }
-  next.armed = true;  // PLAN_B4 Task 5a: stored under this firmware -> may connect
+  // PLAN_B4 Task 5a: armed only by a build with the MQTT client; without one an
+  // already-armed flag is kept as it is.
+  next.armed = mqtt_next_armed(this->mqtt_link_ != nullptr, next.armed);
   MqttPref p{};
   if (!mqtt_to_pref(next, this->identity_mac(), &p) || !this->mqtt_pref_.save(&p) || !global_preferences->sync()) {
     ESP_LOGE(TAG, "MQTT.SetConfig: storing the config in flash failed");
