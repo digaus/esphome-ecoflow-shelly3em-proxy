@@ -122,8 +122,9 @@ void EfPro3emProxy::setup() {
   // BLE on demand: esp32_ble::setup() (priority BLUETOOTH, before us) only queued
   // the stack start (state ENABLE); disable() cancels it before the stack runs.
   this->ble_demand_.configure(this->ble_mode_ == BleMode::ON_DEMAND, this->ble_timeout_);
-  // PLAN_B4 Task 5b: a refused runtime switch-on restarts the device (BleCmd::RESTART).
+  // PLAN_B4 Task 5b/5d: every runtime switch-on restarts the device, which comes up with BLE on (BleCmd::RESTART).
   this->ble_demand_.allow_restart(true);
+  this->ble_demand_.boot_only(true);  // PLAN_B4 Task 5d: BLE starts only at boot
   if (this->ble_mode_ == BleMode::ON_DEMAND && esp32_ble::global_ble != nullptr) {
     esp32_ble::global_ble->disable();
     ESP_LOGI(TAG, "BLE on demand: off until switched on (auto-off after %u s without a client, 0 = never)",
@@ -1100,12 +1101,17 @@ void EfPro3emProxy::ble_demand_tick_() {
                  "BLE on refused: the BLE stack already ran in this boot and no restart is allowed now (heap free "
                  "%u B, max block %u B). BLE stays off; restart the ESP, then switch BLE on",
                  (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block);
-      } else {
+      } else if (block < BleDemand::ENABLE_MIN_BLOCK) {
         ESP_LOGW(TAG,
                  "BLE on refused: largest free heap block %u B < %u B (heap free %u B). BLE stays off; free memory "
                  "(stop the MQTT session, close WebSocket clients) or restart, then switch BLE on again",
                  (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
                  (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      } else {  // PLAN_B4 Task 5d
+        ESP_LOGW(TAG,
+                 "BLE on refused: BLE starts only at boot and no restart is allowed in this boot (heap free %u B, max "
+                 "block %u B). BLE stays off; restart the ESP, then switch BLE on",
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block);
       }
       if (this->ble_restart_boot_ && this->boot_ble_result_ == 0) {  // PLAN_B4 Task 5b: boot report
         this->boot_ble_result_ = 2;
@@ -1123,6 +1129,12 @@ void EfPro3emProxy::ble_demand_tick_() {
         ESP_LOGW(TAG,
                  "BLE on: the BLE stack already ran in this boot (heap free %u B, max block %u B, min free %u B); a "
                  "restart gives it a fresh heap. Restarting in %u ms; BLE comes on after the restart",
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block,
+                 (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned) BLE_RESTART_DELAY_MS);
+      } else if (this->ble_demand_.boot_only()) {  // PLAN_B4 Task 5d
+        ESP_LOGW(TAG,
+                 "BLE on: BLE starts only at boot (heap free %u B, max block %u B, min free %u B). Restarting in %u "
+                 "ms; BLE comes on after the restart",
                  (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block,
                  (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned) BLE_RESTART_DELAY_MS);
       } else {

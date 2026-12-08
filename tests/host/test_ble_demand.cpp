@@ -686,6 +686,97 @@ int main() {
     CHECK(d.stack_used());
     CHECK(d.refused());
   }
+  // --- PLAN_B4 Task 5d: boot_only -- every runtime switch-on restarts; BLE starts only at boot ---
+  {  // fresh boot, plenty of heap: a switch-on restarts anyway
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_only(true);
+    CHECK(d.boot_only());
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::RESTART);
+    CHECK(d.restart_pending());
+    CHECK(d.wanted());
+    CHECK(!d.stack_used());
+    CHECK(d.tick(10, false, 0, 100000) == BleCmd::NONE);
+  }
+  {  // small block: RESTART as well
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_only(true);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 1000) == BleCmd::RESTART);
+  }
+  {  // flagged boot: block-guarded ENABLE; a later switch-on restarts again
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_only(true);
+    d.boot_with_ble();
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    d.tick(10, true, 0);
+    CHECK(d.state() == BleState::ON);
+    d.request(false);
+    d.tick(20, true, 0);
+    d.tick(30, true, 0);
+    d.tick(40, false, 0);
+    d.request(true);
+    CHECK(d.tick(50, false, 0, 100000) == BleCmd::RESTART);
+  }
+  {  // flagged boot + a switch-on before its first tick: still the boot enable
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_only(true);
+    d.boot_with_ble();
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+  }
+  {  // flagged boot refused (loop protection): a later switch-on is REFUSE, not RESTART, not ENABLE
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_only(true);
+    d.boot_with_ble();
+    CHECK(d.tick(0, false, 0, 1000) == BleCmd::REFUSE);
+    CHECK(!d.restart_allowed());
+    d.request(true);
+    CHECK(d.tick(10, false, 0, 100000) == BleCmd::REFUSE);
+    CHECK(d.refused());
+    CHECK(!d.restart_pending());
+    CHECK(!d.stack_used());
+  }
+  {  // always: the boot want enables (block-guarded); switched off and on -> RESTART
+    BleDemand d;
+    d.configure(false, 0);
+    d.allow_restart(true);
+    d.boot_only(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    d.tick(10, true, 0);
+    d.request(false);
+    d.tick(20, true, 0);
+    d.tick(30, true, 0);
+    d.tick(40, false, 0);
+    d.request(true);
+    CHECK(d.tick(50, false, 0, 100000) == BleCmd::RESTART);
+  }
+  {  // boot_only without allow_restart: a switch-on is refused (the proxy always allows restarts)
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.boot_only(true);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::REFUSE);
+    CHECK(!d.wanted());
+  }
+  {  // default (boot_only not called): Task 5c behaviour, first switch-on enables
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    CHECK(!d.boot_only());
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+  }
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

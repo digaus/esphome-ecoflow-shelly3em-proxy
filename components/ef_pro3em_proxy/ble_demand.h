@@ -17,8 +17,12 @@ enum class BleCmd : uint8_t {
   ENABLE,      // call esp32_ble::global_ble->enable()
   BEGIN_STOP,  // release our advertising reference + close all BLE clients
   DISABLE,     // call esp32_ble::global_ble->disable()
-  REFUSE,      // PLAN_B4 Task 5a: ENABLE refused (largest free heap block < ENABLE_MIN_BLOCK); wanted -> false, no retry
-  RESTART,     // PLAN_B4 Task 5b: ENABLE refused, restart allowed: set the boot flag and restart; wanted stays true
+  // PLAN_B4 Task 5a/5c/5d: ENABLE refused (stack already used, boot_only, or largest free heap
+  // block < ENABLE_MIN_BLOCK); wanted -> false, no retry
+  REFUSE,
+  // PLAN_B4 Task 5b/5c/5d: ENABLE refused (stack already used, boot_only, or largest free heap
+  // block < ENABLE_MIN_BLOCK), restart allowed: set the boot flag and restart; wanted stays true
+  RESTART,
 };
 
 enum class BleState : uint8_t { OFF, STARTING, ON, STOPPING, DISABLING };
@@ -41,7 +45,7 @@ class BleDemand {
   // block nor the free heap predicts a safe re-init (device runs: block 34816 B ok,
   // 32768 B esp_bluedroid_init -1, 43008 B with 73 KB free: panic in BTU_ShutDown).
   // 40 KB: raised from 32 KB after the -1 run; the guard now covers only a first enable
-  // under load (MQTT TLS session, WebSocket clients). Checked by Task 5c Step 6 R7.
+  // under load (MQTT TLS session, WebSocket clients). Checked by Task 5c Step 7 R7 (failed -> Task 5d).
   static constexpr uint32_t ENABLE_MIN_BLOCK = 40 * 1024;
 
   // on_demand: BLE is off after boot and turns itself off after timeout_ms
@@ -65,12 +69,21 @@ class BleDemand {
       this->boot_try_ = false;  // PLAN_B4 Task 5b: a flagged-boot want switched off is no boot try any more
   }
 
-  // PLAN_B4 Task 5b (Human decision 2026-12-08): a switch-on that is refused for low
-  // heap returns RESTART instead of REFUSE; the proxy then restarts the device, which
-  // comes up with BLE on (boot_with_ble()). Off by default (Task 5a behaviour); the
-  // proxy turns it on in setup(). Only for request(true): the always-mode boot want
-  // and the flagged boot never restart.
+  // PLAN_B4 Task 5b/5c/5d (Human decisions 2026-12-08): a switch-on that cannot start BLE
+  // in place (stack already used, boot_only, or low heap) returns RESTART instead of
+  // REFUSE; the proxy then restarts the device, which comes up with BLE on (boot_with_ble()).
+  // Off by default (Task 5a behaviour); the proxy turns it on in setup(). Only for
+  // request(true): the always-mode boot want and the flagged boot never restart.
   void allow_restart(bool on) { this->restart_ok_ = on; }
+
+  // PLAN_B4 Task 5d (Human decision 2026-12-08): BLE starts only at boot. A runtime switch-on
+  // (request(true)) always takes the refusal branch: RESTART (or REFUSE when no restart is
+  // allowed). The flagged boot's enable and the always-mode boot want stay block-guarded.
+  // Bluedroid crashes in several init paths when its init runs short of heap (Task 5c R7:
+  // btc_config_lock assert at 65-69 KB free, 40 KB block, first enable); only boot-time
+  // enables (~136 KB free) are proven safe.
+  void boot_only(bool on) { this->boot_only_ = on; }
+  bool boot_only() const { return this->boot_only_; }
 
   // PLAN_B4 Task 5b: the previous boot restarted for memory. BLE is wanted as if the
   // switch had been turned on (same heap guard on the next tick, same on_demand
@@ -102,7 +115,8 @@ class BleDemand {
           return BleCmd::NONE;
         }
         if (this->wanted_) {
-          if (this->stack_used_ || largest_block < ENABLE_MIN_BLOCK) {
+          if (this->stack_used_ || (this->boot_only_ && this->requested_ && !this->boot_try_) ||
+              largest_block < ENABLE_MIN_BLOCK) {
             if (this->restart_ok_ && this->requested_ && !this->boot_try_) {
               // PLAN_B4 Task 5b/5c: a restart gives a fresh heap (~100 KB largest block);
               // the caller sets the boot flag and restarts. wanted stays true. Task 5c: a
@@ -118,8 +132,9 @@ class BleDemand {
             if (!this->requested_ || this->boot_try_)
               this->restart_ok_ = false;
             this->boot_try_ = false;
-            // Do not start Bluedroid on a fragmented heap (it asserts when its host
-            // init fails). Latched off: no retry loop; the next request() tries again.
+            // Do not start Bluedroid on a used or fragmented heap, or at runtime with
+            // boot_only (it asserts when its host init fails). Latched off: no retry loop;
+            // the next request() decides again (RESTART if a restart is still allowed).
             this->wanted_ = false;
             this->refused_ = true;
             return BleCmd::REFUSE;
@@ -254,6 +269,7 @@ class BleDemand {
   bool boot_try_{false};         // Task 5b: first enable decision after boot_with_ble()
   bool restart_pending_{false};  // Task 5b: RESTART returned
   bool stack_used_{false};       // Task 5c: the BLE stack ran (or was started) in this boot
+  bool boot_only_{false};        // Task 5d: every runtime switch-on restarts (BLE starts only at boot)
   uint32_t timeout_ms_{0};
   uint32_t idle_since_{0};
   uint32_t stop_start_{0};

@@ -122,7 +122,8 @@ class EfPro3emProxy : public Component {
   const char *ble_state() const { return BleDemand::state_str(this->ble_demand_.state()); }
   // Seconds until the on_demand auto-off, 0 if none is pending.
   uint32_t ble_off_in_s() const;
-  // True while a BLE switch-on stays refused for low heap (PLAN_B4 Task 5a).
+  // True while a BLE switch-on stays refused (low heap at a boot enable, or no restart allowed in
+  // this boot; PLAN_B4 Task 5a/5d).
   bool ble_refused() const { return this->ble_demand_.refused(); }
   // PLAN_B4 Task 5b: true while the virtual meter sends no periodic em data (BLE stack
   // in use in ble_mode on_demand, ble_quiets_em()). Main loop only. Non-const:
