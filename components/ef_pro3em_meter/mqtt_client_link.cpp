@@ -1,0 +1,550 @@
+#include "mqtt_client_link.h"
+
+#ifdef USE_EF_METER_MQTT
+
+#include "esphome/core/application.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+#include "../ef_pro3em_proxy/ecoflow_ca.h"
+#include "../ef_pro3em_proxy/rpc_util.h"
+
+#include <cstring>
+#include <sys/time.h>
+
+namespace esphome::ef_pro3em_meter {
+
+ESPHOME_LOG_TAG(TAG, "ef_pro3em_meter.mqtt");
+
+static constexpr UBaseType_t TX_QUEUE_LEN = 8;
+static constexpr UBaseType_t RX_QUEUE_LEN = 8;
+static constexpr UBaseType_t RX_RESERVED = 2;     // rx_q_ slots kept free for error events (messages dropped first)
+static constexpr uint32_t TX_TASK_STACK = 4096;
+static constexpr int MQTT_BUFFER_SIZE = 2048;     // in + out buffer each; larger messages arrive in chunks
+static constexpr int MQTT_TASK_STACK = 6144;      // esp-mqtt default (mqtt_config.h MQTT_TASK_STACK)
+static constexpr uint64_t MQTT_OUTBOX_LIMIT = 4096;
+static constexpr uint32_t DROP_LOG_INTERVAL_MS = 60000;
+static constexpr time_t MIN_VALID_UNIXTIME = 1704067200;  // same rule as the meter (2024-01-01)
+
+// ===========================================================================
+// lifecycle (main loop)
+// ===========================================================================
+void MqttClientLink::setup() {
+  this->tx_q_ = xQueueCreate(TX_QUEUE_LEN, sizeof(TxItem *));
+  this->rx_q_ = xQueueCreate(RX_QUEUE_LEN, sizeof(RxItem *));
+  if (this->tx_q_ == nullptr || this->rx_q_ == nullptr ||
+      xTaskCreate(&MqttClientLink::tx_task_, "ef_mqtt_tx", TX_TASK_STACK, this, 5, &this->tx_task_handle_) != pdPASS) {
+    ESP_LOGE(TAG, "MQTT link: queue/task allocation failed; MQTT disabled");
+    this->mark_failed();
+    return;
+  }
+  this->meter_->add_on_sample_callback([this]() { this->on_sample_(); });
+}
+
+void MqttClientLink::dump_config() {
+  ESP_LOGCONFIG(TAG, "EcoFlow virtual meter MQTT client:");
+  ESP_LOGCONFIG(TAG, "  allow_insecure_tls: %s (a stored password always uses the EcoFlow CA)",
+                YESNO(this->allow_insecure_));
+  ESP_LOGCONFIG(TAG, "  em_notify_interval: %u ms", (unsigned) this->em_notify_interval_ms_);
+  ESP_LOGCONFIG(TAG, "  state: %s", this->state_text().c_str());
+}
+
+void MqttClientLink::on_config_changed(const MqttConfig &cfg) {
+  // May run before setup(): only store and flag (B1 MqttLink contract).
+  this->cfg_ = cfg;
+  this->apply_pending_ = true;
+}
+
+bool MqttClientLink::wifi_up_() const {
+#ifdef USE_WIFI
+  return wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected();
+#else
+  return false;
+#endif
+}
+
+std::string MqttClientLink::sta_ssid_() const {
+#ifdef USE_WIFI
+  if (!this->wifi_up_())
+    return "";
+  char buf[wifi::SSID_BUFFER_SIZE];
+  return wifi::global_wifi_component->wifi_ssid_to(buf);
+#else
+  return "";
+#endif
+}
+
+int64_t MqttClientLink::unix_ms_() const {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec < MIN_VALID_UNIXTIME)
+    return -1;
+  return static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+}
+
+std::string MqttClientLink::state_text() const {
+  if (!this->plan_.ok)
+    return this->plan_.err.empty() || this->plan_.err == "disabled" ? std::string("disabled")
+                                                                     : "invalid config (" + this->plan_.err + ")";
+  if (!this->wifi_up_())  // before up_: a session cannot be up without WiFi
+    return "waiting for WiFi";
+  if (this->up_)
+    return "connected";
+  if (!this->retry_armed_)
+    return "connecting";
+  const int32_t left = static_cast<int32_t>(this->retry_at_ - millis());
+  return "retry in " + std::to_string(left > 0 ? left / 1000 : 0) + " s (" +
+         (this->last_error_.empty() ? std::string("disconnected") : this->last_error_) + ")";
+}
+
+void MqttClientLink::loop() {
+  if (this->tx_q_ == nullptr)
+    return;
+  const uint32_t now = App.get_loop_component_start_time();
+
+  // 1) Connection state from the per-generation atomics (never lost, see header).
+  this->reconcile_(now);
+
+  // 2) Messages and error details from rx_q_.
+  RxItem *rx = nullptr;
+  for (int n = 0; n < 8 && xQueueReceive(this->rx_q_, &rx, 0) == pdTRUE; n++) {
+    if (rx == nullptr)
+      continue;
+    if (rx->gen == this->gen_) {  // events of a replaced client are ignored
+      switch (rx->kind) {
+        case RxKind::REFUSED:
+          this->last_error_ = "refused, rc " + std::to_string(rx->code);
+          ESP_LOGW(TAG, "MQTT: broker refused the connection (CONNACK rc %d)", rx->code);
+          break;
+        case RxKind::TRANSPORT_ERROR: {
+          // tls stack = mbedTLS error, captured by esp-tls on every handshake / read failure
+          // (e.g. -0x2700 cert verify failed: untrusted chain OR hostname mismatch; -0x7f00 alloc
+          // failed; -0x50 connection reset after the handshake). It is the attribution key.
+          // cert verify flags = mbedTLS X.509 flags: always 0 in this build (esp-tls reads them only
+          // with a kept peer certificate, CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE=n); logged, not used.
+          // esp-tls stores the mbedTLS error as a positive number (-ret); printed as -0x....
+          const unsigned stack = static_cast<unsigned>(rx->code3 < 0 ? -rx->code3 : rx->code3);
+          char buf[96];
+          snprintf(buf, sizeof(buf), "transport/TLS error 0x%x, tls stack -0x%x, cert flags 0x%x", (unsigned) rx->code,
+                   stack, (unsigned) rx->code4);
+          this->last_error_ = buf;
+          ESP_LOGW(TAG, "MQTT: transport error: esp-tls 0x%x, tls stack -0x%x, cert verify flags 0x%x, errno %d",
+                   (unsigned) rx->code, stack, (unsigned) rx->code4, rx->code2);
+          break;
+        }
+        case RxKind::MESSAGE:
+          this->on_message_(rx->topic, rx->payload);
+          break;
+      }
+    }
+    delete rx;
+  }
+
+  // 3) WiFi gating (network timing rule, B1 contract: no client before setup is complete and WiFi is up).
+  const bool wifi = this->wifi_up_();
+  if (!wifi && this->wifi_was_up_ && this->plan_.ok) {
+    // WiFi lost: esp-mqtt would notice the dead TCP session only after the keepalive
+    // (60 s). Mark the session down now and re-create the client when WiFi returns.
+    if (this->up_)
+      ESP_LOGW(TAG, "MQTT: WiFi lost, session considered down");
+    this->up_ = false;
+    this->retry_armed_ = false;
+    this->reapply_on_wifi_ = true;
+  }
+  if (this->apply_pending_ && App.is_setup_complete() && !this->is_failed()) {
+    // A disabled / invalid config only destroys the client (no network): applied
+    // without the WiFi gate. A connectable config waits for WiFi.
+    if (wifi || !plan_connection(this->cfg_, this->allow_insecure_, this->meter_->device_id()).ok)
+      this->apply_now_(false);
+  } else if (wifi && !this->wifi_was_up_ && this->reapply_on_wifi_) {
+    this->apply_now_(false);  // WiFi is back: fresh client, connects at once
+  }
+  this->wifi_was_up_ = wifi;
+
+  // 4) Retry after the back-off.
+  if (this->plan_.ok && !this->up_ && this->retry_armed_ && wifi &&
+      static_cast<int32_t>(now - this->retry_at_) >= 0) {
+    if (this->reapply_on_retry_) {
+      this->reapply_on_retry_ = false;
+      this->retry_armed_ = false;
+      this->apply_now_(/*keep_failures=*/true);
+    } else {
+      auto *it = new TxItem();
+      it->kind = TxKind::RECONNECT;
+      it->gen = this->gen_;
+      if (this->post_tx_(it))
+        this->retry_armed_ = false;  // re-armed by the next disconnect event (reconcile_)
+    }
+  }
+  if (this->up_ && this->sub_pending_)
+    this->post_subscribe_();
+
+  this->notify_tick_(now);
+  this->heartbeat_tick_(now);
+
+  if (now - this->drop_log_at_ >= DROP_LOG_INTERVAL_MS) {
+    this->drop_log_at_ = now;
+    const uint32_t d = this->dropped_.exchange(0);
+    if (d > 0)
+      ESP_LOGW(TAG, "MQTT: %u messages/events dropped in the last %u s", (unsigned) d,
+               (unsigned) (DROP_LOG_INTERVAL_MS / 1000));
+    // Feasibility gate (PLAN_B4 Task 5): stack high-water marks in bytes (ESP-IDF counts stacks in bytes).
+    ESP_LOGD(TAG, "MQTT: stack high water: ef_mqtt_tx %u B, mqtt_task %u B",
+             (unsigned) uxTaskGetStackHighWaterMark(this->tx_task_handle_), (unsigned) this->mqtt_stack_hwm_.load());
+  }
+}
+
+void MqttClientLink::reconcile_(uint32_t now) {
+  // Only once the tx task has applied our latest APPLY: the counters then belong to
+  // generation gen_ (tx_apply_ resets them before it stores client_gen_, and no newer
+  // APPLY can exist because only this loop posts them).
+  if (this->client_gen_.load() != this->gen_)
+    return;
+  if (this->init_failed_.exchange(false)) {
+    // Client init/start failed in the tx task (low memory): re-create the client after the back-off.
+    this->last_error_ = "client init failed";
+    this->reapply_on_retry_ = true;
+    this->on_disconnected_(now);
+    return;
+  }
+  const uint32_t c = this->conn_events_.load();
+  const uint32_t d = this->disc_events_.load();
+  const bool new_conn = c != this->seen_conn_;
+  const bool new_disc = d != this->seen_disc_;
+  this->seen_conn_ = c;
+  this->seen_disc_ = d;
+  // A session ended or an attempt failed (several since the last loop count as one).
+  if (new_disc)
+    this->on_disconnected_(now);
+  // A session came up and is still up. If it already went down again, its
+  // disconnect is (or will be) counted in disc_events_ and handled above / next loop.
+  if (new_conn && this->connected_.load())
+    this->on_connected_(now);
+}
+
+void MqttClientLink::apply_now_(bool keep_failures) {
+  const ConnPlan p = plan_connection(this->cfg_, this->allow_insecure_, this->meter_->device_id());
+  if (this->up_) {
+    // A clean DISCONNECT (client destroy in the tx task) suppresses the will, so clear our
+    // retained birth first; FIFO order puts it before the APPLY in the tx task.
+    // Whether a real Shelly does this is not known (conjecture, PLAN_B4 D6/U9).
+    this->publish_(this->topics_.online, "false", 1, true);
+  }
+  auto *it = new TxItem();
+  it->kind = TxKind::APPLY;
+  it->gen = this->gen_ + 1;
+  it->plan = p;
+  if (p.ok) {
+    it->topic = make_topics(p.prefix).online;
+    it->user = this->cfg_.user;
+    it->pass = this->cfg_.pass;
+  }
+  if (!this->post_tx_(it)) {
+    this->apply_pending_ = true;  // queue full: retried on the next loop
+    return;
+  }
+  this->apply_pending_ = false;
+  this->reapply_on_wifi_ = false;
+  this->gen_++;
+  this->plan_ = p;
+  this->topics_ = p.ok ? make_topics(p.prefix) : Topics{};
+  this->up_ = false;
+  this->sub_pending_ = false;
+  this->seen_conn_ = 0;
+  this->seen_disc_ = 0;
+  if (!keep_failures) {
+    this->failures_ = 0;
+    this->last_error_.clear();
+  }
+  this->retry_armed_ = false;
+  this->device_info_cache_.clear();
+  if (!p.ok) {
+    ESP_LOGI(TAG, "MQTT: client stopped (%s)", p.err.c_str());
+    return;
+  }
+  if (!this->cfg_.pass.empty() && (this->cfg_.ssl_ca.empty() || this->cfg_.ssl_ca == "*"))
+    ESP_LOGW(TAG, "MQTT: ssl_ca '%s' ignored: with a stored password the broker must present a certificate "
+                  "of the EcoFlow CA",
+             this->cfg_.ssl_ca.c_str());
+  // Never log the password, only whether one is set.
+  ESP_LOGI(TAG, "MQTT: connecting to %s:%u (%s) client_id=%s prefix=%s pass_set=%s", p.host.c_str(),
+           (unsigned) p.port, tls_mode_name(p.tls), p.client_id.c_str(), p.prefix.c_str(),
+           YESNO(!this->cfg_.pass.empty()));
+}
+
+void MqttClientLink::on_connected_(uint32_t now) {
+  this->up_ = true;
+  this->failures_ = 0;
+  this->retry_armed_ = false;
+  this->last_error_.clear();
+  ESP_LOGI(TAG, "MQTT: connected to %s:%u", this->plan_.host.c_str(), (unsigned) this->plan_.port);
+  // Order as captured: SUBSCRIBE <prefix>/rpc, birth, NotifyFullStatus, NotifyStatus mqtt.
+  this->sub_pending_ = this->cfg_.enable_rpc;
+  if (this->sub_pending_)
+    this->post_subscribe_();  // retried from loop() while the tx queue is full
+  this->publish_(this->topics_.online, "true", 1, true);
+  if (this->notify_enabled_()) {
+    const std::string ts = format_ts(this->unix_ms_());
+    const std::string &src = this->meter_->device_id();
+    this->publish_(this->topics_.events,
+                   notify_full_status_frame(src, this->topics_.events_dst, ts, this->meter_->shelly_status_result()), 1,
+                   false);
+    this->publish_(this->topics_.events,
+                   notify_status_frame(src, this->topics_.events_dst, ts, "mqtt", "{\"connected\":true}"), 1, false);
+  }
+  // NotifyFullStatus carries em:0: the next em:0 NotifyStatus follows one interval later.
+  this->last_em_pub_ms_ = now;
+}
+
+void MqttClientLink::on_disconnected_(uint32_t now) {
+  if (this->up_)
+    ESP_LOGW(TAG, "MQTT: disconnected");
+  this->up_ = false;
+  this->sub_pending_ = false;
+  this->failures_++;
+  this->retry_at_ = now + backoff_ms(this->failures_);
+  this->retry_armed_ = true;
+}
+
+bool MqttClientLink::post_tx_(TxItem *it) {
+  if (xQueueSend(this->tx_q_, &it, 0) == pdTRUE)
+    return true;
+  delete it;
+  this->dropped_++;
+  return false;
+}
+
+void MqttClientLink::post_subscribe_() {
+  auto *it = new TxItem();
+  it->kind = TxKind::SUBSCRIBE;
+  it->gen = this->gen_;
+  it->topic = this->topics_.rpc;
+  it->qos = 1;
+  if (this->post_tx_(it))
+    this->sub_pending_ = false;
+}
+
+void MqttClientLink::publish_(const std::string &topic, std::string payload, uint8_t qos, bool retain) {
+  if (!this->up_)
+    return;  // a real meter drops notifications while MQTT is down (capture)
+  auto *it = new TxItem();
+  it->kind = TxKind::PUBLISH;
+  it->gen = this->gen_;
+  it->topic = topic;
+  it->payload = std::move(payload);
+  it->qos = qos;
+  it->retain = retain;
+  this->post_tx_(it);
+}
+
+// ===========================================================================
+// em:0 NotifyStatus at a fixed cadence (D1, Human decision 2026-12-07). Built in
+// Task 4, not as a stub, so the Task 5 gate measures the publish load (R6, F8).
+// ===========================================================================
+bool MqttClientLink::em_valid_() const {
+  // B1: "no data" until the first accepted sample (current_em() serves placeholder
+  // zeros then). Stale values after that (on_stale zero: 0 W, hold: last values) are sent.
+  return std::strcmp(this->meter_->source_state(), "no data") != 0;
+}
+
+void MqttClientLink::em_tick_(uint32_t now) {
+  // Every em_notify_interval_ms_ (default 1 s), also with unchanged values; no value
+  // threshold. current_em() applies the stale policy, so a stale timeout or
+  // mark_stale() shows up in the next em:0 without a sample.
+  if (!this->notify_enabled_() || !this->em_valid_())
+    return;
+  if (em_notify_due(now - this->last_em_pub_ms_, this->em_notify_interval_ms_))
+    this->publish_em_(now, this->meter_->current_em());
+}
+
+void MqttClientLink::publish_em_(uint32_t now, const EmOut &e) {
+  this->publish_(this->topics_.events,
+                 notify_status_frame(this->meter_->device_id(), this->topics_.events_dst, format_ts(this->unix_ms_()),
+                                     "em:0", em_notify_json(e)),
+                 1, false);
+  this->last_em_pub_ms_ = now;
+}
+
+// Task 4 stubs, replaced in Task 8.
+void MqttClientLink::on_message_(const std::string &topic, const std::string &payload) {
+  ESP_LOGD(TAG, "MQTT: message on %s (%u bytes) ignored (no RPC handling yet)", topic.c_str(),
+           (unsigned) payload.size());
+}
+void MqttClientLink::notify_tick_(uint32_t now) { this->em_tick_(now); }  // em:0 only (D1)
+void MqttClientLink::heartbeat_tick_(uint32_t /*now*/) {}
+void MqttClientLink::on_sample_() {}
+
+// ===========================================================================
+// tx task: the only caller of esp-mqtt APIs
+// ===========================================================================
+void MqttClientLink::tx_task_(void *arg) {
+  auto *self = static_cast<MqttClientLink *>(arg);
+  for (;;) {
+    TxItem *it = nullptr;
+    if (xQueueReceive(self->tx_q_, &it, portMAX_DELAY) != pdTRUE || it == nullptr)
+      continue;
+    switch (it->kind) {
+      case TxKind::APPLY:
+        self->tx_apply_(it);
+        break;
+      case TxKind::RECONNECT:
+        if (self->client_ != nullptr && it->gen == self->client_gen_.load())
+          esp_mqtt_client_reconnect(self->client_);  // ESP_FAIL if not waiting to reconnect: ignored
+        break;
+      case TxKind::SUBSCRIBE:
+        if (self->client_ != nullptr && it->gen == self->client_gen_.load() && self->connected_.load() &&
+            esp_mqtt_client_subscribe(self->client_, it->topic.c_str(), it->qos) < 0)
+          self->dropped_++;
+        break;
+      case TxKind::PUBLISH:
+        // CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED (codegen) makes a publish during a
+        // disconnect fail fast instead of queueing QoS 1 in the outbox.
+        if (self->client_ == nullptr || it->gen != self->client_gen_.load() || !self->connected_.load() ||
+            esp_mqtt_client_publish(self->client_, it->topic.c_str(), it->payload.data(),
+                                    static_cast<int>(it->payload.size()), it->qos, it->retain ? 1 : 0) < 0)
+          self->dropped_++;
+        break;
+    }
+    delete it;
+  }
+}
+
+void MqttClientLink::tx_apply_(TxItem *it) {
+  if (this->client_ != nullptr) {
+    esp_mqtt_client_destroy(this->client_);  // stops the mqtt task (DISCONNECT if connected); blocks this task only
+    this->client_ = nullptr;
+  }
+  // Per-generation state, reset BEFORE client_gen_ is published (loop() reads the
+  // counters only while client_gen_ == its gen_). The old client's task is gone.
+  this->connected_.store(false);
+  this->conn_events_.store(0);
+  this->disc_events_.store(0);
+  this->init_failed_.store(false);
+  this->active_ = it->plan;
+  this->active_user_ = std::move(it->user);
+  this->active_pass_ = std::move(it->pass);
+  this->active_will_ = std::move(it->topic);
+  this->client_gen_.store(it->gen);
+  if (!this->active_.ok) {
+    this->active_pass_.clear();
+    return;
+  }
+  esp_mqtt_client_config_t c{};
+  c.broker.address.hostname = this->active_.host.c_str();
+  c.broker.address.port = this->active_.port;
+  c.broker.address.transport =
+      this->active_.tls == TlsMode::PLAIN ? MQTT_TRANSPORT_OVER_TCP : MQTT_TRANSPORT_OVER_SSL;
+  if (this->active_.tls == TlsMode::VERIFY_ECOFLOW_CA) {
+    // PEM, NUL-terminated -> certificate_len stays 0 (mqtt_client.h). Hostname
+    // verification stays on: skip_cert_common_name_check=false, common_name=NULL
+    // -> esp-tls calls mbedtls_ssl_set_hostname(host) (esp_tls_mbedtls.c:920-933),
+    // so the server certificate must match `host`. A set certificate takes
+    // precedence over CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY (esp_tls_mbedtls.c:989-1033).
+    c.broker.verification.certificate = ef_pro3em_proxy::ECOFLOW_CA_BUNDLE;
+    c.broker.verification.skip_cert_common_name_check = false;
+  }
+  // TlsMode::INSECURE: no certificate; only reachable with allow_insecure_tls (codegen
+  // then sets CONFIG_ESP_TLS_INSECURE / SKIP_SERVER_CERT_VERIFY) and without a pass.
+  c.credentials.client_id = this->active_.client_id.c_str();
+  if (!this->active_user_.empty())
+    c.credentials.username = this->active_user_.c_str();
+  if (!this->active_pass_.empty())
+    c.credentials.authentication.password = this->active_pass_.c_str();
+  c.session.keepalive = 60;
+  c.session.disable_clean_session = false;
+  c.session.protocol_ver = MQTT_PROTOCOL_V_3_1_1;
+  c.session.last_will.topic = this->active_will_.c_str();
+  c.session.last_will.msg = "false";
+  c.session.last_will.msg_len = 5;
+  c.session.last_will.qos = 0;
+  c.session.last_will.retain = 1;
+  c.network.disable_auto_reconnect = true;  // the main loop drives reconnects (back-off, WiFi gating)
+  c.buffer.size = MQTT_BUFFER_SIZE;
+  c.task.stack_size = MQTT_TASK_STACK;
+  c.outbox.limit = MQTT_OUTBOX_LIMIT;
+  this->client_ = esp_mqtt_client_init(&c);
+  if (this->client_ == nullptr ||
+      esp_mqtt_client_register_event(this->client_, MQTT_EVENT_ANY, &MqttClientLink::mqtt_event_, this) != ESP_OK ||
+      esp_mqtt_client_start(this->client_) != ESP_OK) {
+    ESP_LOGE(TAG, "MQTT: esp_mqtt_client init/start failed (low memory?)");
+    if (this->client_ != nullptr) {
+      esp_mqtt_client_destroy(this->client_);
+      this->client_ = nullptr;
+    }
+    this->init_failed_.store(true);  // reconciled by loop(), not queued (cannot be lost)
+    App.wake_loop_threadsafe();
+  }
+}
+
+// ===========================================================================
+// mqtt task (or tx task): update atomics / copy to the main loop, nothing else
+// ===========================================================================
+void MqttClientLink::mqtt_event_(void *arg, esp_event_base_t /*base*/, int32_t event_id, void *event_data) {
+  auto *self = static_cast<MqttClientLink *>(arg);
+  auto *ev = static_cast<esp_mqtt_event_handle_t>(event_data);
+  if (xTaskGetCurrentTaskHandle() != self->tx_task_handle_) {  // esp-mqtt's own task
+    const uint32_t hwm = uxTaskGetStackHighWaterMark(nullptr);
+    const uint32_t old = self->mqtt_stack_hwm_.load();
+    if (old == 0 || hwm < old)
+      self->mqtt_stack_hwm_.store(hwm);
+  }
+  RxItem *rx = nullptr;
+  switch (static_cast<esp_mqtt_event_id_t>(event_id)) {
+    case MQTT_EVENT_CONNECTED:
+      self->connected_.store(true);
+      self->conn_events_.fetch_add(1);  // after connected_ (reconcile_ reads the counter first)
+      App.wake_loop_threadsafe();
+      return;
+    case MQTT_EVENT_DISCONNECTED:
+      self->connected_.store(false);
+      self->disc_events_.fetch_add(1);
+      App.wake_loop_threadsafe();
+      return;
+    case MQTT_EVENT_ERROR:
+      if (ev->error_handle == nullptr)
+        break;
+      rx = new RxItem();
+      if (ev->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+        rx->kind = RxKind::REFUSED;
+        rx->code = static_cast<int>(ev->error_handle->connect_return_code);
+      } else {
+        rx->kind = RxKind::TRANSPORT_ERROR;
+        rx->code = static_cast<int>(ev->error_handle->esp_tls_last_esp_err);
+        rx->code2 = ev->error_handle->esp_transport_sock_errno;
+        rx->code3 = ev->error_handle->esp_tls_stack_err;
+        rx->code4 = ev->error_handle->esp_tls_cert_verify_flags;
+      }
+      break;
+    case MQTT_EVENT_DATA: {
+      std::string topic, payload;
+      if (self->assembler_.feed(ev->topic, ev->topic_len > 0 ? static_cast<size_t>(ev->topic_len) : 0, ev->data,
+                                static_cast<size_t>(ev->data_len), static_cast<size_t>(ev->current_data_offset),
+                                static_cast<size_t>(ev->total_data_len), &topic, &payload)) {
+        rx = new RxItem();
+        rx->kind = RxKind::MESSAGE;
+        rx->topic = std::move(topic);
+        rx->payload = std::move(payload);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  if (rx == nullptr)
+    return;
+  rx->gen = self->client_gen_.load();
+  // Messages are dropped first (RPC bursts); RX_RESERVED slots stay free for error details.
+  if ((rx->kind == RxKind::MESSAGE && uxQueueSpacesAvailable(self->rx_q_) <= RX_RESERVED) ||
+      xQueueSend(self->rx_q_, &rx, 0) != pdTRUE) {
+    delete rx;
+    self->dropped_++;
+    return;
+  }
+  App.wake_loop_threadsafe();
+}
+
+}  // namespace esphome::ef_pro3em_meter
+
+#endif  // USE_EF_METER_MQTT

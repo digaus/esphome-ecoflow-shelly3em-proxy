@@ -3,6 +3,14 @@ import logging
 import esphome.codegen as cg
 from esphome.components import socket
 from esphome.components.ef_pro3em_proxy import EfPro3emProxy
+from esphome.components.esp32 import (
+    add_idf_component,
+    add_idf_sdkconfig_option,
+    allow_insecure_tls,
+    idf_version,
+    include_builtin_idf_component,
+    request_tls,
+)
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_ID,
@@ -44,6 +52,34 @@ StalePolicy = ef_pro3em_meter_ns.enum("StalePolicy", is_class=True)
 STALE_POLICIES = {"zero": StalePolicy.ZERO, "hold": StalePolicy.HOLD}
 # EmSource implementation (PLAN_B2); not a Component, driven by EfPro3emMeter.
 Gen1Source = ef_pro3em_meter_ns.class_("Gen1Source")
+
+CONF_MQTT_CLIENT = "mqtt_client"
+CONF_ALLOW_INSECURE_TLS = "allow_insecure_tls"
+CONF_EM_NOTIFY_INTERVAL = "em_notify_interval"
+MqttClientLink = ef_pro3em_meter_ns.class_("MqttClientLink", cg.Component)
+
+# ESP MQTT client to the EcoFlow cloud (PLAN_B4). Broker, credentials and topics
+# come from MQTT.SetConfig at runtime, not from YAML.
+MQTT_CLIENT_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.declare_id(MqttClientLink),
+        # Test builds only: allow ssl_ca "*" (no certificate check) while NO
+        # password is stored. A stored password always forces the EcoFlow CA.
+        cv.Optional(CONF_ALLOW_INSECURE_TLS, default=False): cv.boolean,
+        # em:0 NotifyStatus period (D1, Human decision 2026-12-07). Raise it if the
+        # EcoFlow broker throttles or disconnects at 1 s (R6).
+        cv.Optional(CONF_EM_NOTIFY_INTERVAL, default="1s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=cv.TimePeriod(seconds=1), max=cv.TimePeriod(seconds=15)),
+        ),
+    }
+).extend(cv.COMPONENT_SCHEMA)
+
+
+def _consume_mqtt_sockets(config):
+    if CONF_MQTT_CLIENT in config:
+        socket.consume_sockets(1, "ef_pro3em_meter.mqtt")(config)
+    return config
 
 
 def _identity_mac(value):
@@ -158,11 +194,13 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Exclusive(CONF_SHELLY_GEN1, "source"): GEN1_SCHEMA,
             cv.Exclusive(CONF_SENSORS, "source"): SENSORS_SCHEMA,
+            cv.Optional(CONF_MQTT_CLIENT): MQTT_CLIENT_SCHEMA,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _check_gen1_interval,
     cv.only_on_esp32,
     _check_update_interval,
+    _consume_mqtt_sockets,
 )
 
 
@@ -182,6 +220,12 @@ def _final_validate(config):
         )
     if CONF_SENSORS in config:
         final_validate_sensors(config[CONF_SENSORS], config[CONF_STALE_TIMEOUT])
+    if CONF_MQTT_CLIENT in config and "mqtt" in full:
+        _LOGGER.warning(
+            "ef_pro3em_meter: mqtt_client sets CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED "
+            "for the whole build; ESPHome's mqtt: component then also drops "
+            "publishes while disconnected."
+        )
     return config
 
 
@@ -220,3 +264,24 @@ async def to_code(config):
 
     if CONF_SENSORS in config:
         await sensors_to_code(var, config[CONF_SENSORS], config[CONF_STALE_TIMEOUT])
+
+    if CONF_MQTT_CLIENT in config:
+        mc = config[CONF_MQTT_CLIENT]
+        cg.add_define("USE_EF_METER_MQTT")
+        # Same enabling as ESPHome's mqtt component (components/mqtt/__init__.py:665-673).
+        if idf_version() >= cv.Version(6, 0, 0):
+            add_idf_component(name="espressif/mqtt", ref="1.0.0")
+        else:
+            include_builtin_idf_component("mqtt")
+        request_tls()
+        # Drop instead of queueing QoS 1 publishes while disconnected (D4).
+        add_idf_sdkconfig_option("CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED", True)
+        if mc[CONF_ALLOW_INSECURE_TLS]:
+            allow_insecure_tls()
+        link = cg.new_Pvariable(mc[CONF_ID])
+        await cg.register_component(link, mc)
+        cg.add(link.set_meter(var))
+        cg.add(link.set_proxy(proxy))
+        cg.add(link.set_allow_insecure_tls(mc[CONF_ALLOW_INSECURE_TLS]))
+        cg.add(link.set_em_notify_interval(mc[CONF_EM_NOTIFY_INTERVAL]))
+        cg.add(var.set_mqtt_link(link))

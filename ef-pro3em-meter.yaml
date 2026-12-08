@@ -71,6 +71,12 @@ ef_pro3em_meter:
   # frequency: 50.0                # Hz, used when a source has no frequency
   # stale_timeout: 15s             # no valid sample this long -> stale
   # on_stale: zero                 # zero: power/current/pf -> 0 | hold: keep last values
+  # Connects to the broker the EcoFlow app stores via MQTT.SetConfig (EcoFlow
+  # cloud). Without this block MQTT.GetStatus always reports connected:false.
+  mqtt_client:
+    id: virt_mqtt
+    # em_notify_interval: 1s      # em:0 NotifyStatus period, 1s-15s (raise if the cloud objects)
+    # allow_insecure_tls: false   # test builds only, see README
 
 # Test feed: phase a imports 500 W, phase b exports 200 W, phase c idle;
 # fixed energy counters. Switch off -> "stale" after stale_timeout.
@@ -130,6 +136,12 @@ text_sensor:
     update_interval: 5s
     lambda: |-
       return std::string(id(virt_meter).mqtt_configured() ? "stored" : "none");
+  - platform: template
+    name: "Cloud MQTT"
+    id: meter_cloud_mqtt
+    update_interval: 5s
+    lambda: |-
+      return id(virt_mqtt).state_text();
 
 button:
   - platform: restart
