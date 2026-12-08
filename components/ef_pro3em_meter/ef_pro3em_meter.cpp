@@ -62,6 +62,9 @@ void EfPro3emMeter::setup() {
     if (stored_mac != this->identity_mac())
       ESP_LOGW(TAG, "Stored MQTT credentials belong to identity %s, current identity is %s: re-onboard in the app",
                stored_mac.c_str(), this->identity_mac().c_str());
+    if (this->mqtt_.enable && !this->mqtt_.armed)
+      ESP_LOGW(TAG, "MQTT config was stored by an older firmware: not armed, the MQTT client will not connect. "
+                    "Re-arm with MQTT.SetConfig (e.g. {\"config\":{\"enable\":true}}) or re-onboard in the app");
   }
   if (this->source_ != nullptr)
     this->source_->setup(this);
@@ -292,6 +295,7 @@ std::string EfPro3emMeter::rpc_mqtt_set_config_(const Call &c) {
     ESP_LOGW(TAG, "MQTT.SetConfig rejected: %s", err.c_str());  // err never contains request values
     return error_envelope(c.id_tok, this->src_(), rc, err);
   }
+  next.armed = true;  // PLAN_B4 Task 5a: stored under this firmware -> may connect
   MqttPref p{};
   if (!mqtt_to_pref(next, this->identity_mac(), &p) || !this->mqtt_pref_.save(&p) || !global_preferences->sync()) {
     ESP_LOGE(TAG, "MQTT.SetConfig: storing the config in flash failed");

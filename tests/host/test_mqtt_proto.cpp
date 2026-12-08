@@ -144,6 +144,7 @@ int main() {
     c.topic_prefix = "/shelly/thing/property/post/SM3AAABBCCDDEEFF";
     c.ssl_ca = "ca.pem";
     c.pass = "secret";
+    c.armed = true;
     ConnPlan p = plan_connection(c, true, "ecoflowpro3em-aabbccddeeff");
     CHECK(p.ok);
     CHECK(p.tls == TlsMode::VERIFY_ECOFLOW_CA);
@@ -204,6 +205,25 @@ int main() {
     c.topic_prefix = "ok";
     c.server = "secret-host:99999";
     CHECK(plan_connection(c, true, "d").err.find("secret") == std::string::npos);
+  }
+  // --- PLAN_B4 Task 5a: a config that is not armed (stored before B4) never connects ---
+  {
+    MqttConfig c;
+    c.enable = true;
+    c.server = "mqtt-e.ecoflow.com:8893";
+    c.client_id = "SM3AAABBCCDDEEFF";
+    c.pass = "secret";
+    c.ssl_ca = "ca.pem";
+    CHECK(!c.armed);  // default: fail closed
+    ConnPlan p = plan_connection(c, true, "d");
+    CHECK(!p.ok);
+    CHECK_EQ(p.err, std::string("not armed"));
+    CHECK(p.host.empty());  // nothing planned
+    c.enable = false;
+    CHECK_EQ(plan_connection(c, true, "d").err, std::string("disabled"));  // disabled wins
+    c.enable = true;
+    c.armed = true;
+    CHECK(plan_connection(c, true, "d").ok);
   }
 
   // --- ChunkAssembler ---

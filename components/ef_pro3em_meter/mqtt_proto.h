@@ -38,6 +38,7 @@ struct ConnPlan {
 // server = "host[:port]" (no scheme, no IPv6 literal); default port 1883 (PLAIN)
 // or 8883 (TLS) (Shelly defaults, conjecture). Empty client_id / topic_prefix
 // fall back to device_id (Shelly behaviour, conjecture).
+// A config that is not armed (MqttConfig::armed) never connects: err "not armed".
 ConnPlan plan_connection(const MqttConfig &c, bool allow_insecure, const std::string &device_id);
 const char *tls_mode_name(TlsMode m);
 

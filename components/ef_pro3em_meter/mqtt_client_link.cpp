@@ -98,9 +98,13 @@ int64_t MqttClientLink::unix_ms_() const {
 }
 
 std::string MqttClientLink::state_text() const {
-  if (!this->plan_.ok)
-    return this->plan_.err.empty() || this->plan_.err == "disabled" ? std::string("disabled")
-                                                                     : "invalid config (" + this->plan_.err + ")";
+  if (!this->plan_.ok) {
+    if (this->plan_.err.empty() || this->plan_.err == "disabled")
+      return "disabled";
+    if (this->plan_.err == "not armed")
+      return "not armed";
+    return "invalid config (" + this->plan_.err + ")";
+  }
   if (!this->wifi_up_())  // before up_: a session cannot be up without WiFi
     return "waiting for WiFi";
   if (this->up_)

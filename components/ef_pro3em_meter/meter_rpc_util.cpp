@@ -186,7 +186,7 @@ bool mqtt_to_pref(const MqttConfig &c, const std::string &identity_mac, MqttPref
   MqttPref p{};
   p.version = MQTT_PREF_VERSION;
   p.flags = (c.enable ? 1 : 0) | (c.rpc_ntf ? 2 : 0) | (c.status_ntf ? 4 : 0) | (c.use_client_cert ? 8 : 0) |
-            (c.enable_rpc ? 16 : 0) | (c.enable_control ? 32 : 0);
+            (c.enable_rpc ? 16 : 0) | (c.enable_control ? 32 : 0) | (c.armed ? 64 : 0);
   if (!copy_slot(p.server, sizeof(p.server), c.server) || !copy_slot(p.client_id, sizeof(p.client_id), c.client_id) ||
       !copy_slot(p.user, sizeof(p.user), c.user) || !copy_slot(p.pass, sizeof(p.pass), c.pass) ||
       !copy_slot(p.topic_prefix, sizeof(p.topic_prefix), c.topic_prefix) ||
@@ -207,6 +207,7 @@ bool mqtt_from_pref(const MqttPref &p, MqttConfig *out, std::string *identity_ma
   c.use_client_cert = p.flags & 8;
   c.enable_rpc = p.flags & 16;
   c.enable_control = p.flags & 32;
+  c.armed = p.flags & 64;
   c.server = read_slot(p.server, sizeof(p.server));
   c.client_id = read_slot(p.client_id, sizeof(p.client_id));
   c.user = read_slot(p.user, sizeof(p.user));

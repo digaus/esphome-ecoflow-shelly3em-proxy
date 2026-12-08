@@ -64,7 +64,7 @@ class MqttClientLink : public Component, public MqttLink {
   bool connected() const override { return this->connected_.load() && this->wifi_up_(); }
   void on_config_changed(const MqttConfig &cfg) override;
 
-  // For a template text sensor: "disabled", "invalid config (<reason>)",
+  // For a template text sensor: "disabled", "not armed", "invalid config (<reason>)",
   // "waiting for WiFi", "connecting", "connected", "retry in N s (<last error>)".
   std::string state_text() const;
 

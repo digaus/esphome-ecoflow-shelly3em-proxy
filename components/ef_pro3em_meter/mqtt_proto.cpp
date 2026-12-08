@@ -55,6 +55,10 @@ ConnPlan plan_connection(const MqttConfig &c, bool allow_insecure, const std::st
     p.err = "disabled";
     return p;
   }
+  if (!c.armed) {  // stored before B4 (PLAN_B4 Task 5a): kept, but never used to connect
+    p.err = "not armed";
+    return p;
+  }
   if (!c.pass.empty()) {
     p.tls = TlsMode::VERIFY_ECOFLOW_CA;  // security contract: never PLAIN / INSECURE with a pass
   } else if (c.ssl_ca.empty()) {

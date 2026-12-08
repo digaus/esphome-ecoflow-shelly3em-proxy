@@ -221,6 +221,32 @@ int main() {
     CHECK_EQ(mac, std::string(13, 'A'));
     CHECK_EQ(r.topic_prefix, std::string(""));
   }
+  // --- PLAN_B4 Task 5a: armed = flags bit 6; a pre-B4 record loads unarmed but complete ---
+  {
+    MqttConfig c;
+    std::string err;
+    CHECK(!c.armed);
+    CHECK(parse_mqtt_setconfig(SETCONFIG, &c, &err) == 0);
+    CHECK(!c.armed);  // not a Shelly key: parsing never arms
+    CHECK(mqtt_config_json(c).find("armed") == std::string::npos);
+    c.armed = true;
+    CHECK(parse_mqtt_setconfig(R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"armed":false}}})", &c, &err) == 0);
+    CHECK(c.armed);  // an "armed" key in a request is ignored
+    MqttPref p{};
+    CHECK(mqtt_to_pref(c, "AABBCCDDEEFF", &p));
+    CHECK((p.flags & 64) != 0);
+    CHECK(p.version == 1);  // same layout, no version bump
+    MqttConfig r;
+    std::string mac;
+    CHECK(mqtt_from_pref(p, &r, &mac));
+    CHECK(r.armed);
+    p.flags = static_cast<uint8_t>(p.flags & ~64);  // what pre-B4 firmware wrote
+    CHECK(mqtt_from_pref(p, &r, &mac));
+    CHECK(!r.armed);
+    CHECK(r.enable);  // the config itself is kept (MQTT.GetConfig reports it)
+    CHECK_EQ(r.server, std::string("mqtt-e.ecoflow.com:8893"));
+    CHECK_EQ(r.pass, std::string("S3cretXYZ"));
+  }
 
   // --- WiFi ---
   {

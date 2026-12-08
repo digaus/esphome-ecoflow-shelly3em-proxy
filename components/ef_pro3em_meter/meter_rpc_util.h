@@ -19,13 +19,19 @@ struct MqttConfig {
   bool enable = false;
   std::string server, client_id, user, pass, topic_prefix, ssl_ca;
   bool rpc_ntf = true, status_ntf = false, use_client_cert = false, enable_rpc = true, enable_control = true;
+  // Not a Shelly key (never parsed from MQTT.SetConfig, never in MQTT.GetConfig).
+  // true once an MQTT.SetConfig was stored by firmware with the B4 client; a record
+  // written before (flags bit 6 = 0) loads as false and the client does not connect
+  // (PLAN_B4 Task 5a, Human decision 2026-12-08). Fail closed by default.
+  bool armed = false;
 };
 
-// Flash (NVS) layout. Bump MQTT_PREF_VERSION when the layout changes.
+// Flash (NVS) layout. Bump MQTT_PREF_VERSION when the layout changes (a new flag bit in a
+// formerly-zero position is not a layout change).
 static constexpr uint8_t MQTT_PREF_VERSION = 1;
 struct MqttPref {
   uint8_t version;
-  uint8_t flags;  // bit0 enable, 1 rpc_ntf, 2 status_ntf, 3 use_client_cert, 4 enable_rpc, 5 enable_control
+  uint8_t flags;  // bit0 enable, 1 rpc_ntf, 2 status_ntf, 3 use_client_cert, 4 enable_rpc, 5 enable_control, 6 armed (B4; pre-B4 firmware wrote 0)
   char server[64];
   char client_id[32];
   char user[64];
