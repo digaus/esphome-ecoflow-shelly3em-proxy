@@ -62,9 +62,11 @@ void EfPro3emMeter::setup() {
     if (stored_mac != this->identity_mac())
       ESP_LOGW(TAG, "Stored MQTT credentials belong to identity %s, current identity is %s: re-onboard in the app",
                stored_mac.c_str(), this->identity_mac().c_str());
-    if (this->mqtt_.enable && !this->mqtt_.armed)
-      ESP_LOGW(TAG, "MQTT config was stored by an older firmware: not armed, the MQTT client will not connect. "
-                    "Re-arm with MQTT.SetConfig (e.g. {\"config\":{\"enable\":true}}) or re-onboard in the app");
+    // Only where MQTT.SetConfig can arm, i.e. in a build with the MQTT client.
+    if (this->mqtt_link_ != nullptr && this->mqtt_.enable && !this->mqtt_.armed)
+      ESP_LOGW(TAG, "MQTT config not armed (stored by an older firmware or a build without the MQTT client): "
+                    "the MQTT client will not connect. Re-arm with MQTT.SetConfig "
+                    "(e.g. {\"config\":{\"enable\":true}}) or re-onboard in the app");
   }
   if (this->source_ != nullptr)
     this->source_->setup(this);
@@ -295,9 +297,9 @@ std::string EfPro3emMeter::rpc_mqtt_set_config_(const Call &c) {
     ESP_LOGW(TAG, "MQTT.SetConfig rejected: %s", err.c_str());  // err never contains request values
     return error_envelope(c.id_tok, this->src_(), rc, err);
   }
-  // PLAN_B4 Task 5a: armed only by a build with the MQTT client; without one an
-  // already-armed flag is kept as it is.
-  next.armed = mqtt_next_armed(this->mqtt_link_ != nullptr, next.armed);
+  // PLAN_B4 Task 5a: armed only by a build with the MQTT client; a build without
+  // one stores the config unarmed (also clears an earlier armed flag).
+  next.armed = this->mqtt_link_ != nullptr;
   MqttPref p{};
   if (!mqtt_to_pref(next, this->identity_mac(), &p) || !this->mqtt_pref_.save(&p) || !global_preferences->sync()) {
     ESP_LOGE(TAG, "MQTT.SetConfig: storing the config in flash failed");

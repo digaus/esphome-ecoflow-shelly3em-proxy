@@ -289,9 +289,8 @@ To use the stored config, re-arm it once:
 (keeps all other settings), or onboard the meter again in the EcoFlow app. To
 drop it instead, send `MQTT.SetConfig` with `"enable":false` and the strings
 set to `null`. A config stored by a build without `mqtt_client:` (e.g. the Gen1
-or Home Assistant example) is not armed either, unless a build with the client
-had armed it before: after switching to a build with `mqtt_client:`, send
-`MQTT.SetConfig` again.
+or Home Assistant example) is not armed either: after switching to a build with
+`mqtt_client:`, send `MQTT.SetConfig` again.
 
 ### Data source: ESPHome / Home Assistant sensors (`sensors:`)
 
