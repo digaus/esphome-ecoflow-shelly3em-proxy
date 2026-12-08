@@ -1276,6 +1276,10 @@ std::string EfPro3emProxy::boot_ble_report() const {
              (unsigned) this->boot_ble_at_ms_, (unsigned) this->boot_ble_block_);
     return s + buf;
   }
+  if (this->boot_ble_up_ms_ != 0) {  // no enable decision, but BLE came up (ble_mode: always adopts the boot stack)
+    snprintf(buf, sizeof(buf), "restart boot: BLE adopted, up at %u ms", (unsigned) this->boot_ble_up_ms_);
+    return s + buf;
+  }
   return s + "restart boot: enable pending";
 }
 

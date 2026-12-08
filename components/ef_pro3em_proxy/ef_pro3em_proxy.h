@@ -137,7 +137,8 @@ class EfPro3emProxy : public Component {
   // with "reset <reason>; " (esp_reset_reason(): sw, panic, int_wdt, task_wdt, wdt,
   // brownout, poweron, ...), then "normal boot", or for a boot after a restart for memory
   // "restart boot: BLE on at T ms (free F B, block B B), up at U ms" / "restart boot:
-  // refused at T ms (block B B), no further restart" / "restart boot: enable pending".
+  // refused at T ms (block B B), no further restart" / "restart boot: BLE adopted, up at
+  // U ms" (no enable decision, e.g. ble_mode: always) / "restart boot: enable pending".
   // The gate YAML shows it as a 5 s template text sensor.
   std::string boot_ble_report() const;
   // heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL); also used by test lambdas.
