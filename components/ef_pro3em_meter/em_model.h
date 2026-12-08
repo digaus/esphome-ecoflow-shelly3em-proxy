@@ -64,4 +64,11 @@ std::string em_status_json(const EmOut &e);
 // EMData.GetStatus result / Shelly.GetStatus "emdata:0" (9 keys, capture order).
 std::string emdata_status_json(const EmDataOut &d);
 
+// ---- PLAN_B4: MQTT NotifyStatus payloads (keys as a real meter publishes them) ----
+// NotifyStatus "em:0": 22 keys in alphabetical order, no "id" / "user_calibrated_phase",
+// same decimals as em_status_json (capture 15:11:08.185).
+std::string em_notify_json(const EmOut &e);
+// NotifyStatus "emdata:0": 8 keys, no "id", 2 decimals (capture 15:11:00.638).
+std::string emdata_notify_json(const EmDataOut &d);
+
 }  // namespace esphome::ef_pro3em_meter

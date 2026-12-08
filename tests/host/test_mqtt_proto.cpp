@@ -1,0 +1,220 @@
+// Host-side tests for ef_pro3em_meter/mqtt_proto + the B4 em_model notify
+// builders. Expected strings are copied from docs/research/capture/capture.jsonl.
+// Build + run: see PLAN_B4 V1.
+#include "em_model.h"
+#include "mqtt_proto.h"
+#include <cstdio>
+#include <string>
+
+using namespace esphome::ef_pro3em_meter;
+
+static int g_fail = 0;
+#define CHECK_EQ(actual, expected)                                                              \
+  do {                                                                                          \
+    auto _a = (actual);                                                                         \
+    auto _e = (expected);                                                                       \
+    if (!(_a == _e)) {                                                                          \
+      std::printf("FAIL %s:%d\n  expected: %s\n  actual:   %s\n", __FILE__, __LINE__,          \
+                  std::string(_e).c_str(), std::string(_a).c_str());                           \
+      g_fail++;                                                                                 \
+    }                                                                                           \
+  } while (0)
+#define CHECK(cond)                                                                             \
+  do {                                                                                          \
+    if (!(cond)) {                                                                              \
+      std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);                               \
+      g_fail++;                                                                                 \
+    }                                                                                           \
+  } while (0)
+
+static PhaseOut ph(float p, float s, float i, float f, float pf, float v) {
+  PhaseOut o;
+  o.act_power = p;
+  o.aprt_power = s;
+  o.current = i;
+  o.freq = f;
+  o.pf = pf;
+  o.voltage = v;
+  return o;
+}
+
+int main() {
+  const std::string SRC = "shelly3em63g3-8cbfea9a1b90";
+  const std::string PFX = "/shelly/thing/property/post/SM3A8CBFEA9A1B90";
+
+  // --- em_notify_json + notify_status_frame == captured NotifyStatus em:0 (15:11:08.185) ---
+  {
+    EmOut e;
+    e.ph[0] = ph(-78.0f, 88.7f, 0.392f, 50.0f, 0.86f, 226.2f);
+    e.ph[1] = ph(-75.3f, 86.4f, 0.383f, 50.0f, 0.85f, 226.2f);
+    e.ph[2] = ph(-73.0f, 84.3f, 0.372f, 50.0f, 0.84f, 226.5f);
+    e.total_act_power = -226.229f;
+    e.total_aprt_power = 259.438f;
+    e.total_current = 1.146f;
+    const Topics t = make_topics(PFX);
+    CHECK_EQ(notify_status_frame(SRC, t.events_dst, format_ts(1796652650220LL), "em:0", em_notify_json(e)),
+             std::string(R"({"src":"shelly3em63g3-8cbfea9a1b90","dst":"/shelly/thing/property/post/SM3A8CBFEA9A1B90/events","method":"NotifyStatus","params":{"ts":1796652650.22,"em:0":{"a_act_power":-78.0,"a_aprt_power":88.7,"a_current":0.392,"a_freq":50.0,"a_pf":0.86,"a_voltage":226.2,"b_act_power":-75.3,"b_aprt_power":86.4,"b_current":0.383,"b_freq":50.0,"b_pf":0.85,"b_voltage":226.2,"c_act_power":-73.0,"c_aprt_power":84.3,"c_current":0.372,"c_freq":50.0,"c_pf":0.84,"c_voltage":226.5,"n_current":null,"total_act_power":-226.229,"total_aprt_power":259.438,"total_current":1.146}}})"));
+  }
+  // --- emdata_notify_json == captured NotifyStatus emdata:0 (15:11:00.638) ---
+  {
+    EmDataOut d;
+    d.valid = true;
+    d.act[0] = 3245.98; d.ret[0] = 1972008.42;
+    d.act[1] = 7186.87; d.ret[1] = 1971302.18;
+    d.act[2] = 3507.57; d.ret[2] = 1985794.85;
+    d.total_act = 13940.42;
+    d.total_act_ret = 5929105.45;
+    CHECK_EQ(notify_status_frame(SRC, PFX + "/events", format_ts(1796652660150LL), "emdata:0", emdata_notify_json(d)),
+             std::string(R"({"src":"shelly3em63g3-8cbfea9a1b90","dst":"/shelly/thing/property/post/SM3A8CBFEA9A1B90/events","method":"NotifyStatus","params":{"ts":1796652660.15,"emdata:0":{"a_total_act_energy":3245.98,"a_total_act_ret_energy":1972008.42,"b_total_act_energy":7186.87,"b_total_act_ret_energy":1971302.18,"c_total_act_energy":3507.57,"c_total_act_ret_energy":1985794.85,"total_act":13940.42,"total_act_ret":5929105.45}}})"));
+  }
+  // --- other envelopes ---
+  CHECK_EQ(notify_status_frame("d", "p/events", "1796652653.11", "mqtt", "{\"connected\":true}"),
+           std::string(R"({"src":"d","dst":"p/events","method":"NotifyStatus","params":{"ts":1796652653.11,"mqtt":{"connected":true}}})"));
+  CHECK_EQ(notify_full_status_frame("d", "p/events", "5.00", R"({"ble":{},"mqtt":{"connected":true}})"),
+           std::string(R"({"src":"d","dst":"p/events","method":"NotifyFullStatus","params":{"ts":5.00,"ble":{},"mqtt":{"connected":true}}})"));
+  CHECK_EQ(notify_full_status_frame("d", "e", "0", "{}"),
+           std::string(R"({"src":"d","dst":"e","method":"NotifyFullStatus","params":{"ts":0}})"));
+  CHECK_EQ(notify_full_status_frame("d", "e", "0", "garbage"),
+           std::string(R"({"src":"d","dst":"e","method":"NotifyFullStatus","params":{"ts":0}})"));
+  // malformed / truncated objects never produce invalid JSON: params fall back to {"ts":..}
+  for (const char *bad : {R"({"a":1)", R"({"a":"}")", R"({"a":1}})", R"({"a":[1})", "{ x"}) {
+    CHECK_EQ(notify_full_status_frame("d", "e", "0", bad),
+             std::string(R"({"src":"d","dst":"e","method":"NotifyFullStatus","params":{"ts":0}})"));
+  }
+  CHECK_EQ(notify_full_status_frame("d", "e", "0", "{\"a\":{\"b\":[1,\"}\"]}} \n"),
+           std::string(R"({"src":"d","dst":"e","method":"NotifyFullStatus","params":{"ts":0,"a":{"b":[1,"}"]}}})"));
+  CHECK_EQ(notify_event_frame("d", "e", "1.00", "[]"),
+           std::string(R"({"src":"d","dst":"e","method":"NotifyEvent","params":{"ts":1.00,"events":[]}})"));
+  // --- format_ts ---
+  CHECK_EQ(format_ts(-1), std::string("0"));
+  CHECK_EQ(format_ts(1796652653005LL), std::string("1796652653.00"));
+  CHECK_EQ(format_ts(1796652653999LL), std::string("1796652653.99"));
+  // --- topics ---
+  {
+    const Topics t = make_topics("/p/x");
+    CHECK_EQ(t.online, std::string("/p/x/online"));
+    CHECK_EQ(t.rpc, std::string("/p/x/rpc"));
+    CHECK_EQ(t.events, std::string("/p/x/events/rpc"));
+    CHECK_EQ(t.events_dst, std::string("/p/x/events"));
+  }
+  CHECK_EQ(reply_topic("/shelly/SM3A8CBFEA9A1B90/thing/property/set_reply"),
+           std::string("/shelly/SM3A8CBFEA9A1B90/thing/property/set_reply/rpc"));
+  CHECK_EQ(reply_topic(""), std::string(""));
+  CHECK_EQ(reply_topic(R"(a\"b)"), std::string(""));
+  CHECK_EQ(reply_topic("a/+/b"), std::string(""));
+  CHECK_EQ(reply_topic("a/#"), std::string(""));
+  CHECK_EQ(reply_topic(std::string(253, 'x')), std::string(""));
+  // --- back-off ladder ---
+  CHECK(backoff_ms(0) == 0);
+  CHECK(backoff_ms(1) == 5000);
+  CHECK(backoff_ms(2) == 10000);
+  CHECK(backoff_ms(6) == 160000);
+  CHECK(backoff_ms(7) == 300000);
+  CHECK(backoff_ms(1000) == 300000);
+
+  // --- plan_connection: security contract ---
+  {
+    MqttConfig c;
+    c.enable = true;
+    c.server = "mqtt-e.ecoflow.com:8893";
+    c.client_id = "SM3AAABBCCDDEEFF";
+    c.user = "device-x";
+    c.topic_prefix = "/shelly/thing/property/post/SM3AAABBCCDDEEFF";
+    c.ssl_ca = "ca.pem";
+    c.pass = "secret";
+    ConnPlan p = plan_connection(c, true, "ecoflowpro3em-aabbccddeeff");
+    CHECK(p.ok);
+    CHECK(p.tls == TlsMode::VERIFY_ECOFLOW_CA);
+    CHECK_EQ(p.host, std::string("mqtt-e.ecoflow.com"));
+    CHECK(p.port == 8893);
+    CHECK_EQ(p.client_id, std::string("SM3AAABBCCDDEEFF"));
+    CHECK_EQ(p.prefix, std::string("/shelly/thing/property/post/SM3AAABBCCDDEEFF"));
+    // a stored pass forces CA verification, whatever ssl_ca and allow_insecure say
+    for (const char *ca : {"", "*", "user_ca.pem", "ca.pem"}) {
+      c.ssl_ca = ca;
+      c.server = "attacker.example:8893";
+      p = plan_connection(c, true, "dev");
+      CHECK(p.ok);
+      CHECK(p.tls == TlsMode::VERIFY_ECOFLOW_CA);
+    }
+    // without a pass: null -> plain, "*" -> insecure only when allowed
+    c.pass.clear();
+    c.ssl_ca = "";
+    c.server = "192.168.1.241";
+    p = plan_connection(c, false, "dev");
+    CHECK(p.ok && p.tls == TlsMode::PLAIN && p.port == 1883);
+    c.ssl_ca = "*";
+    p = plan_connection(c, false, "dev");
+    CHECK(p.ok && p.tls == TlsMode::VERIFY_ECOFLOW_CA && p.port == 8883);
+    p = plan_connection(c, true, "dev");
+    CHECK(p.ok && p.tls == TlsMode::INSECURE);
+    // defaults: client_id / topic_prefix fall back to the device id
+    c.client_id.clear();
+    c.topic_prefix.clear();
+    p = plan_connection(c, true, "ecoflowpro3em-aabbccddeeff");
+    CHECK_EQ(p.client_id, std::string("ecoflowpro3em-aabbccddeeff"));
+    CHECK_EQ(p.prefix, std::string("ecoflowpro3em-aabbccddeeff"));
+    // rejects
+    c.enable = false;
+    CHECK_EQ(plan_connection(c, true, "d").err, std::string("disabled"));
+    c.enable = true;
+    for (const char *bad : {"", "mqtts://h:8883", "h:", "h:0", "h:65536", "h:12a", ":8883", "fe80::1", "h x:1", "h/p"}) {
+      c.server = bad;
+      p = plan_connection(c, true, "d");
+      CHECK(!p.ok);
+      CHECK_EQ(p.err, std::string("invalid server"));
+    }
+    c.server = "h";
+    c.topic_prefix = "a/#";
+    CHECK_EQ(plan_connection(c, true, "d").err, std::string("invalid topic_prefix"));
+    // the reason never contains a config value
+    c.topic_prefix = "ok";
+    c.server = "secret-host:99999";
+    CHECK(plan_connection(c, true, "d").err.find("secret") == std::string::npos);
+  }
+
+  // --- ChunkAssembler ---
+  {
+    ChunkAssembler a(16);
+    std::string t, p;
+    CHECK(a.feed("tp", 2, "hello", 5, 0, 5, &t, &p));
+    CHECK_EQ(t, std::string("tp"));
+    CHECK_EQ(p, std::string("hello"));
+    // two chunks, the second without a topic (as esp-mqtt delivers them)
+    CHECK(!a.feed("tp", 2, "abc", 3, 0, 6, &t, &p));
+    CHECK(a.feed(nullptr, 0, "def", 3, 3, 6, &t, &p));
+    CHECK_EQ(t, std::string("tp"));
+    CHECK_EQ(p, std::string("abcdef"));
+    // too large -> dropped incl. its tail
+    CHECK(!a.feed("tp", 2, "0123456789", 10, 0, 20, &t, &p));
+    CHECK(!a.feed(nullptr, 0, "0123456789", 10, 10, 20, &t, &p));
+    CHECK(a.dropped() == 1);
+    // offset gap -> dropped
+    CHECK(!a.feed("tp", 2, "ab", 2, 0, 6, &t, &p));
+    CHECK(!a.feed(nullptr, 0, "ef", 2, 4, 6, &t, &p));
+    CHECK(a.dropped() == 2);
+    // an unfinished message followed by a new one: old dropped, new delivered
+    CHECK(!a.feed("tp", 2, "ab", 2, 0, 4, &t, &p));
+    CHECK(a.feed("t2", 2, "xy", 2, 0, 2, &t, &p));
+    CHECK_EQ(p, std::string("xy"));
+    CHECK(a.dropped() == 3);
+  }
+
+  // --- em:0 cadence (D1, Human decision 2026-12-07): fixed period, no value threshold ---
+  {
+    CHECK(EM_NOTIFY_INTERVAL_DEFAULT_MS == 1000);
+    CHECK(!em_notify_due(999, EM_NOTIFY_INTERVAL_DEFAULT_MS));
+    CHECK(em_notify_due(1000, EM_NOTIFY_INTERVAL_DEFAULT_MS));
+    CHECK(em_notify_due(1016, EM_NOTIFY_INTERVAL_DEFAULT_MS));  // one loop late
+    CHECK(!em_notify_due(14999, 15000));                        // YAML maximum
+    CHECK(em_notify_due(15000, 15000));
+    // millis() wrap between two publishes: the unsigned difference stays correct
+    const uint32_t last = 0xFFFFFE00u;
+    CHECK(em_notify_due(static_cast<uint32_t>(0x000001F0u - last), 1000));   // 1008 ms later
+    CHECK(!em_notify_due(static_cast<uint32_t>(0x00000100u - last), 1000));  // 768 ms later
+  }
+
+  if (g_fail == 0)
+    std::printf("ALL TESTS PASSED\n");
+  return g_fail == 0 ? 0 : 1;
+}

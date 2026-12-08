@@ -1,0 +1,112 @@
+#pragma once
+// Framework-free protocol helpers of the ESP MQTT client (PLAN_B4): connection
+// plan incl. the TLS security policy, topics, back-off, chunk reassembly,
+// NotifyStatus / NotifyFullStatus / NotifyEvent envelopes. No ESPHome / ESP-IDF
+// includes: compiled on the host by tests/host/test_mqtt_proto.cpp.
+// Wire formats follow docs/research/ecoflow_mqtt_protocol.md (capture A6).
+#include "em_model.h"
+#include "meter_rpc_util.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace esphome::ef_pro3em_meter {
+
+enum class TlsMode : uint8_t {
+  PLAIN,              // mqtt:// (only without a stored pass)
+  VERIFY_ECOFLOW_CA,  // TLS, server chain verified against ECOFLOW_CA_BUNDLE + hostname check
+  INSECURE,           // TLS without verification (only without a stored pass AND allow_insecure_tls)
+};
+
+struct ConnPlan {
+  bool ok = false;
+  std::string err;  // reason when !ok, never contains a config value
+  std::string host;
+  uint16_t port = 0;
+  TlsMode tls = TlsMode::VERIFY_ECOFLOW_CA;
+  std::string client_id;
+  std::string prefix;  // topic_prefix (device id if the config has none)
+};
+
+// Security contract (PLAN_B4, from the B1 review): MQTT.SetConfig is not
+// authenticated on the LAN and merges keys, so a LAN client could change only
+// `server` / `ssl_ca` and receive the stored password. Therefore a non-empty
+// `pass` ALWAYS forces VERIFY_ECOFLOW_CA, whatever ssl_ca says. Without a pass:
+// ssl_ca ""(null) -> PLAIN, "*" -> INSECURE if allow_insecure else
+// VERIFY_ECOFLOW_CA, anything else ("ca.pem", "user_ca.pem", ...) -> VERIFY_ECOFLOW_CA.
+// server = "host[:port]" (no scheme, no IPv6 literal); default port 1883 (PLAIN)
+// or 8883 (TLS) (Shelly defaults, conjecture). Empty client_id / topic_prefix
+// fall back to device_id (Shelly behaviour, conjecture).
+ConnPlan plan_connection(const MqttConfig &c, bool allow_insecure, const std::string &device_id);
+const char *tls_mode_name(TlsMode m);
+
+struct Topics {
+  std::string online;      // <prefix>/online   (will "false" QoS0 retain, birth "true" QoS1 retain)
+  std::string rpc;         // <prefix>/rpc      (subscribe QoS1)
+  std::string events;      // <prefix>/events/rpc (publish target of all notifications)
+  std::string events_dst;  // <prefix>/events   ("dst" of all notifications)
+};
+Topics make_topics(const std::string &prefix);
+// Reply topic "<src>/rpc" for the raw (still JSON-escaped) "src" of a request.
+// "" (= do not answer) if src is empty, contains a backslash (escape), '+', '#'
+// or a control character, or the topic would exceed 256 bytes.
+std::string reply_topic(const std::string &src_raw);
+
+// Reconnect delay after `failures` consecutive failed attempts (>= 1):
+// 5 s, 10 s, 20 s, 40 s, 80 s, 160 s, then 300 s (conjecture: a real meter's
+// policy is unknown; capped so a broker outage does not hammer it).
+uint32_t backoff_ms(uint32_t failures);
+
+// Reassembles esp-mqtt MQTT_EVENT_DATA chunks (one message may arrive as
+// several events: offset/total). Messages larger than max_total are dropped.
+class ChunkAssembler {
+ public:
+  explicit ChunkAssembler(size_t max_total) : max_(max_total) {}
+  // true: a complete message is in *topic_out / *payload_out.
+  bool feed(const char *topic, size_t topic_len, const char *data, size_t len, size_t offset, size_t total,
+            std::string *topic_out, std::string *payload_out);
+  uint32_t dropped() const { return this->dropped_; }
+
+ protected:
+  size_t max_;
+  bool active_{false};
+  size_t total_{0};
+  std::string topic_, buf_;
+  uint32_t dropped_{0};
+};
+
+// "1796652650.22" from unix milliseconds; "0" when unix_ms < 0 (clock not synced,
+// same convention as the B1 WebSocket NotifyStatus).
+std::string format_ts(int64_t unix_ms);
+// {"src":"<src>","dst":"<dst>","method":"NotifyStatus","params":{"ts":<ts>,"<component>":<json>}}
+std::string notify_status_frame(const std::string &src, const std::string &dst, const std::string &ts,
+                                const std::string &component, const std::string &json);
+// NotifyFullStatus: params = the Shelly.GetStatus result object with "ts" as first key.
+// status_result must be one complete JSON object (string-aware bracket matching,
+// trailing whitespace allowed); anything else (truncated, trailing data, not an
+// object) is replaced by {} so the frame stays valid JSON.
+std::string notify_full_status_frame(const std::string &src, const std::string &dst, const std::string &ts,
+                                     const std::string &status_result);
+// {"src":..,"dst":..,"method":"NotifyEvent","params":{"ts":<ts>,"events":<events_array>}}
+std::string notify_event_frame(const std::string &src, const std::string &dst, const std::string &ts,
+                               const std::string &events_array);
+
+// em:0 NotifyStatus cadence (PLAN_B4 D1, Human decision 2026-12-07): a fixed
+// period, YAML mqtt_client: em_notify_interval (default 1 s, validated 1-15 s in
+// __init__.py), also with unchanged values; no value threshold. The capture showed
+// ~15 s plus early sends at 4-16 s; a real meter sends more often (Human), the
+// exact trigger is unknown (protocol doc). Fallback if the cloud objects: raise
+// em_notify_interval (R6).
+static constexpr uint32_t EM_NOTIFY_INTERVAL_DEFAULT_MS = 1000;
+// True once ms_since_last (an unsigned millis() difference, wrap-safe) reached interval_ms.
+bool em_notify_due(uint32_t ms_since_last, uint32_t interval_ms);
+
+// Largest inbound MQTT message the link reassembles (ChunkAssembler limit). Must
+// hold a Script.PutCode frame with SCRIPT_MAX_CODE (4096, script_emu.h) code
+// characters plus JSON escaping and the envelope (the captured 806-char script
+// is a ~1 KB frame); Task 8 static_asserts MQTT_RX_MAX >= SCRIPT_MAX_CODE + 512.
+// Larger messages are dropped without a reply (no "src" is available then).
+static constexpr size_t MQTT_RX_MAX = 4096 + 1024;
+
+}  // namespace esphome::ef_pro3em_meter
