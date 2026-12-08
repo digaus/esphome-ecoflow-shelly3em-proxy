@@ -227,6 +227,7 @@ class EfPro3emProxy : public Component {
   bool ble_pub_valid_{false};
   bool ble_pub_state_{false};
   bool ble_restart_boot_{false};  // PLAN_B4 Task 5b: this boot followed a restart for memory
+  bool ble_off_boot_{false};      // PLAN_B4 Task 5e: this boot followed a restart to switch BLE off
   uint8_t boot_ble_result_{0};    // PLAN_B4 Task 5b: flagged boot: 0 = no decision yet, 1 = ENABLE, 2 = REFUSE
   uint32_t boot_ble_at_ms_{0};    // millis() of that decision
   uint32_t boot_ble_free_{0};     // heap free at that decision

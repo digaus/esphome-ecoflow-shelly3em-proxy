@@ -777,6 +777,118 @@ int main() {
     d.request(true);
     CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
   }
+  // --- PLAN_B4 Task 5e: switch-off with a connected client restarts (RESTART_OFF) ---
+  {  // client connected at the switch-off -> RESTART_OFF, committed
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.restart_off(true);
+    CHECK(d.restart_off());
+    d.request(true);
+    d.tick(0, false, 0, 100000);  // ENABLE (boot_only not set here)
+    d.tick(10, true, 1);          // ON with a client
+    d.request(false);
+    CHECK(d.tick(20, true, 1) == BleCmd::RESTART_OFF);
+    CHECK(d.restart_pending());
+    CHECK(d.state() == BleState::ON);
+    CHECK(d.tick(30, true, 1) == BleCmd::NONE);
+    d.request(true);  // ignored while committed
+    CHECK(d.tick(40, true, 1) == BleCmd::NONE);
+  }
+  {  // no client at the switch-off -> BEGIN_STOP / DISABLE as before
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.restart_off(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.request(false);
+    CHECK(d.tick(20, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(30, true, 0) == BleCmd::DISABLE);
+    CHECK(!d.restart_pending());
+  }
+  {  // a client connects during the stop grace -> RESTART_OFF after the grace, never DISABLE with a client
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.restart_off(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.request(false);
+    CHECK(d.tick(20, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(25, true, 1) == BleCmd::NONE);  // client appeared, grace running
+    CHECK(d.tick(20 + BleDemand::STOP_GRACE_MS, true, 1) == BleCmd::RESTART_OFF);
+    CHECK(d.restart_pending());
+  }
+  {  // auto-off never sees a client (timer held while connected) -> BEGIN_STOP
+    BleDemand d;
+    d.configure(true, 1000);
+    d.restart_off(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 1);    // client
+    d.tick(500, true, 0);   // last client left (idle_since stays 10: the ON transition tick does not look at clients)
+    CHECK(d.tick(1500, true, 0) == BleCmd::BEGIN_STOP);
+  }
+  {  // always: switch-off with a client -> RESTART_OFF
+    BleDemand d;
+    d.configure(false, 0);
+    d.restart_off(true);
+    d.tick(0, true, 1);  // boot stack adopted, client connected
+    d.request(false);
+    CHECK(d.tick(10, true, 1) == BleCmd::RESTART_OFF);
+  }
+  {  // default (restart_off not called): old behaviour with a client
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 1);
+    d.request(false);
+    CHECK(d.tick(20, true, 1) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(20 + BleDemand::STOP_GRACE_MS, true, 1) == BleCmd::DISABLE);
+  }
+  {  // boot_without_ble (always mode after a RESTART_OFF): not wanted, no ENABLE, a later adopted stack is still adopted
+    BleDemand d;
+    d.configure(false, 0);
+    d.boot_without_ble();
+    CHECK(!d.wanted());
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::NONE);
+    CHECK(d.state() == BleState::OFF);
+    CHECK(d.tick(10, true, 0) == BleCmd::NONE);  // external ble.enable: still adopted
+    CHECK(d.state() == BleState::ON);
+    CHECK(d.wanted());
+  }
+  {  // settle window: switch-off shortly after the last client left waits DISCONNECT_SETTLE_MS, then DISABLE (no restart)
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.restart_off(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);   // ON
+    d.tick(50, true, 1);   // client seen at 50
+    d.tick(100, true, 0);  // client left
+    d.request(false);
+    CHECK(d.tick(200, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(300, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(50 + BleDemand::DISCONNECT_SETTLE_MS - 1, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(50 + BleDemand::DISCONNECT_SETTLE_MS, true, 0) == BleCmd::DISABLE);
+    CHECK(!d.restart_pending());
+  }
+  {  // a client reconnecting inside the settle window -> RESTART_OFF after the stop grace
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.restart_off(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.tick(50, true, 1);
+    d.tick(100, true, 0);
+    d.request(false);
+    CHECK(d.tick(200, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(300, true, 1) == BleCmd::NONE);
+    CHECK(d.tick(200 + BleDemand::STOP_GRACE_MS, true, 1) == BleCmd::RESTART_OFF);
+  }
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

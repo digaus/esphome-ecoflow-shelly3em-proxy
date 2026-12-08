@@ -23,6 +23,9 @@ enum class BleCmd : uint8_t {
   // PLAN_B4 Task 5b/5c/5d: ENABLE refused (stack already used, boot_only, or largest free heap
   // block < ENABLE_MIN_BLOCK), restart allowed: set the boot flag and restart; wanted stays true
   RESTART,
+  // PLAN_B4 Task 5e: switch-off with a connected client: restart instead of disabling (Bluedroid hangs, task WDT);
+  // BLE off after the restart
+  RESTART_OFF,
 };
 
 enum class BleState : uint8_t { OFF, STARTING, ON, STOPPING, DISABLING };
@@ -47,6 +50,12 @@ class BleDemand {
   // 40 KB: raised from 32 KB after the -1 run; the guard now covers only a first enable
   // under load (MQTT TLS session, WebSocket clients). Checked by Task 5c Step 7 R7 (failed -> Task 5d).
   static constexpr uint32_t ENABLE_MIN_BLOCK = 40 * 1024;
+  // PLAN_B4 Task 5e (with restart_off): after the last seen client, wait this long before
+  // DISABLE. The local GATTS disconnect callback comes before the controller removed the
+  // ACL; esp_bluedroid_disable() with an ACL still present waits for Bluedroid's 5000 ms
+  // ACL timer on the loop task (task WDT 5 s). Covers that timer case and a slow phone ack;
+  // not measured (Task 5e Step 7 R10b checks it).
+  static constexpr uint32_t DISCONNECT_SETTLE_MS = 5000;
 
   // on_demand: BLE is off after boot and turns itself off after timeout_ms
   // without a connected client (0 = never). always: BLE is wanted after boot,
@@ -85,6 +94,14 @@ class BleDemand {
   void boot_only(bool on) { this->boot_only_ = on; }
   bool boot_only() const { return this->boot_only_; }
 
+  // PLAN_B4 Task 5e (Human decision 2026-12-08): a switch-off while a client is connected
+  // returns RESTART_OFF instead of BEGIN_STOP / DISABLE (esp32_ble disable() with a
+  // connection open blocks the loop task -> task watchdog); the proxy restarts the device,
+  // which comes up with BLE off. A switch-off within DISCONNECT_SETTLE_MS of the last seen
+  // client waits in STOPPING, then disables. Off by default; the proxy turns it on in setup().
+  void restart_off(bool on) { this->restart_off_ = on; }
+  bool restart_off() const { return this->restart_off_; }
+
   // PLAN_B4 Task 5b: the previous boot restarted for memory. BLE is wanted as if the
   // switch had been turned on (same heap guard on the next tick, same on_demand
   // timeout once ON). Loop protection: if this enable is refused, the result is
@@ -94,6 +111,14 @@ class BleDemand {
     this->refused_ = false;
     this->requested_ = false;
     this->boot_try_ = true;
+  }
+
+  // PLAN_B4 Task 5e: the previous boot restarted to switch BLE off (client connected): BLE not wanted after boot,
+  // also in always mode.
+  void boot_without_ble() {
+    this->wanted_ = false;
+    this->requested_ = false;
+    this->boot_try_ = false;
   }
 
   // Once per loop. active: esp32_ble is_active(); clients: connected BLE
@@ -112,6 +137,7 @@ class BleDemand {
           this->refused_ = false;
           this->boot_try_ = false;
           this->stack_used_ = true;
+          this->note_clients_(now, clients);  // Task 5e
           return BleCmd::NONE;
         }
         if (this->wanted_) {
@@ -151,6 +177,7 @@ class BleDemand {
         if (active) {
           this->state_ = BleState::ON;
           this->idle_since_ = now;
+          this->note_clients_(now, clients);  // Task 5e
           return BleCmd::NONE;
         }
         if (!this->wanted_) {
@@ -175,12 +202,19 @@ class BleDemand {
         }
         if (clients > 0)
           this->idle_since_ = now;  // timer held while connected, restarts at the last disconnect
+        this->note_clients_(now, clients);  // Task 5e
         if (this->wanted_ && this->on_demand_ && this->timeout_ms_ != 0 &&
             now - this->idle_since_ >= this->timeout_ms_) {
           this->wanted_ = false;
           this->auto_off_ = true;
         }
         if (!this->wanted_) {
+          if (this->restart_off_ && clients > 0) {
+            // PLAN_B4 Task 5e: disabling the stack with a connection open hangs it (task WDT):
+            // the caller sets the "BLE off" boot flag and restarts. State stays ON.
+            this->restart_pending_ = true;
+            return BleCmd::RESTART_OFF;
+          }
           this->state_ = BleState::STOPPING;
           this->stop_start_ = now;
           return BleCmd::BEGIN_STOP;
@@ -189,6 +223,22 @@ class BleDemand {
       case BleState::STOPPING:
         if (!active) {
           this->state_ = BleState::OFF;
+          return BleCmd::NONE;
+        }
+        this->note_clients_(now, clients);  // Task 5e
+        if (this->restart_off_) {
+          // PLAN_B4 Task 5e: never DISABLE with a client (one that connected during the stop
+          // grace -> RESTART_OFF after the grace), and never within DISCONNECT_SETTLE_MS of
+          // the last seen client (the ACL may still be up: stay STOPPING, advertising is released).
+          if (clients > 0 && now - this->stop_start_ >= STOP_GRACE_MS) {
+            this->restart_pending_ = true;
+            return BleCmd::RESTART_OFF;
+          }
+          if (clients == 0 && (!this->seen_client_ || now - this->last_client_at_ >= DISCONNECT_SETTLE_MS)) {
+            this->state_ = BleState::DISABLING;
+            this->disable_at_ = now;
+            return BleCmd::DISABLE;
+          }
           return BleCmd::NONE;
         }
         if (clients == 0 || now - this->stop_start_ >= STOP_GRACE_MS) {
@@ -208,6 +258,7 @@ class BleDemand {
           this->wanted_ = true;
           this->idle_since_ = now;
           this->stack_used_ = true;
+          this->note_clients_(now, clients);  // Task 5e
         }
         return BleCmd::NONE;
     }
@@ -259,6 +310,14 @@ class BleDemand {
   }
 
  protected:
+  // PLAN_B4 Task 5e: remember when a client was last seen (start of the disconnect settle window).
+  void note_clients_(uint32_t now, uint8_t clients) {
+    if (clients > 0) {
+      this->last_client_at_ = now;
+      this->seen_client_ = true;
+    }
+  }
+
   BleState state_{BleState::OFF};
   bool on_demand_{false};
   bool wanted_{true};
@@ -270,11 +329,14 @@ class BleDemand {
   bool restart_pending_{false};  // Task 5b: RESTART returned
   bool stack_used_{false};       // Task 5c: the BLE stack ran (or was started) in this boot
   bool boot_only_{false};        // Task 5d: every runtime switch-on restarts (BLE starts only at boot)
+  bool restart_off_{false};      // Task 5e: a switch-off with a connected client restarts (RESTART_OFF)
+  bool seen_client_{false};      // Task 5e: a client was seen in this boot (last_client_at_ valid)
   uint32_t timeout_ms_{0};
   uint32_t idle_since_{0};
   uint32_t stop_start_{0};
   uint32_t start_at_{0};    // tick of our last ENABLE
   uint32_t disable_at_{0};  // tick of our last DISABLE
+  uint32_t last_client_at_{0};  // Task 5e: tick a client was last seen (ON / STOPPING / transitions to ON)
 };
 
 // PLAN_B4 Task 5b (Human decisions 2026-12-08): onboarding needs only BLE + MQTT, so
