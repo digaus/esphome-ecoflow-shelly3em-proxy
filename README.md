@@ -300,7 +300,13 @@ it). All power is then reported on phase a, phases b and c show 0 W.
     (`delta`, `throttle`, …) on them. A power sensor whose own
     `update_interval` is not shorter than `stale_timeout` is rejected at
     validation; most polling platforms default to `60s` when it is not set.
-    Sub-sensors of a hub (no `update_interval` of their own) are not checked.
+    Not checked: sensors declared inside another sensor's block (e.g.
+    `pzemac` / `ina219` `power:`) — set that platform's `update_interval`
+    yourself; and push-fed sensors with `update_interval: never` (e.g. a
+    template sensor fed by `sensor.template.publish`), which are only caught
+    at runtime if they stop publishing. Filters (e.g. `heartbeat`) are not
+    considered by the check; if a sensor with a `heartbeat` filter is
+    rejected, give the sensor itself a shorter `update_interval`.
   - `homeassistant` sensors are exempt from this age check, because Home
     Assistant sends a value only when it changes. Reference them directly:
     a `copy` or template sensor around a `homeassistant` sensor counts as a

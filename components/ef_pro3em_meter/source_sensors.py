@@ -30,6 +30,7 @@ from esphome.const import (
     CONF_UNIT_OF_MEASUREMENT,
     CONF_UPDATE_INTERVAL,
     CONF_VOLTAGE,
+    SCHEDULER_DONT_RUN,
 )
 from esphome.core import CORE
 import esphome.final_validate as fv
@@ -184,10 +185,16 @@ def _check_poll_interval(key, sensor_id, full_config, stale_timeout):
     """A local power sensor must publish more often than stale_timeout, else the
     freshness gate never finds it fresh. Only the declaring block's own
     update_interval is checked: polling platforms store their default (often
-    60s) in the validated config; sub-sensors of a hub have none and are skipped."""
+    60s) in the validated config; sensors declared inside another sensor's
+    block have none and are skipped. `update_interval: never` marks a
+    push-fed sensor (e.g. sensor.template.publish) and is skipped, too; the
+    runtime freshness gate still catches it if it stops publishing. Filters
+    (e.g. heartbeat) are not considered."""
     declaring = fv.get_declaring_config(sensor_id, full_config)
     interval = declaring.get(CONF_UPDATE_INTERVAL)
-    if interval is None or interval.total_milliseconds < stale_timeout.total_milliseconds:
+    if interval is None or interval.total_milliseconds == SCHEDULER_DONT_RUN:
+        return
+    if interval.total_milliseconds < stale_timeout.total_milliseconds:
         return
     raise cv.Invalid(
         f"sensors: '{key}' sensor '{sensor_id}' updates every {interval} "
