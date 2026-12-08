@@ -18,6 +18,8 @@ ota:
 # No baked-in WiFi credentials: the node boots into an AP + captive portal
 # where you enter your WiFi once; ESPHome stores it in flash afterwards.
 wifi:
+  # Light modem sleep raised the ping from ~19 ms to ~200 ms in a measurement.
+  power_save_mode: none
   ap:
     ssid: "EcoFlow-Proxy Setup"
 

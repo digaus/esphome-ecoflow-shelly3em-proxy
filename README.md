@@ -151,6 +151,9 @@ shows off. Do not combine the switch with your own `ble.enable` /
 `ble.disable` automations (the proxy follows them, but its timer then starts
 over).
 
+The example configs set `wifi: power_save_mode: none`: with ESPHome's light
+modem sleep the ping rose from ~19 ms to ~200 ms in a measurement (BLE off).
+
 ### First-time setup
 
 1. Flash the example config to your ESP32. It boots into a WiFi AP

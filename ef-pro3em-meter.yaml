@@ -21,6 +21,8 @@ ota:
 
 # No baked-in WiFi credentials: the node boots into an AP + captive portal.
 wifi:
+  # Light modem sleep raised the ping from ~19 ms to ~200 ms in a measurement.
+  power_save_mode: none
   ap:
     ssid: "EcoFlow-Meter Setup"
 
