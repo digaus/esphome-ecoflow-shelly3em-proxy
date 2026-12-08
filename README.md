@@ -274,7 +274,19 @@ live (`Shelly.Reboot` stays ignored). Whether EcoFlow accepts the virtual meter
 is not verified yet. The sub-block configures with every data source; heap was
 measured with the test feed. Only `ef-pro3em-meter.yaml` has it: add the same
 `mqtt_client:` lines to the `ef_pro3em_meter:` block of
-`ef-pro3em-meter-gen1.yaml` / `-ha.yaml`. Turn the BLE switch on before
+`ef-pro3em-meter-gen1.yaml` / `-ha.yaml`, and the "Cloud MQTT" text sensor to
+their `text_sensor:` block:
+
+```yaml
+  - platform: template
+    name: "Cloud MQTT"
+    id: meter_cloud_mqtt
+    update_interval: 5s
+    lambda: |-
+      return id(virt_mqtt).state_text();
+```
+
+Turn the BLE switch on before
 onboarding (see above) and off again once the app has finished: with BLE on and
 heavy LAN load (WebSocket clients plus frequent HTTP polling) the network can
 stall for minutes, and `ble_mode: always` is not recommended under such load
@@ -287,8 +299,11 @@ allows `ssl_ca: "*"` while **no** password is stored.
 
 `Script.*`: the cloud installs a small script. The ESP cannot run Shelly
 scripts; it stores the script, recognises the timer interval and the publish
-topic, and publishes the same heartbeat natively. Other scripts are accepted
-but do nothing (warning in the log).
+topic, and publishes the same heartbeat natively. Other scripts are stored
+but only emulated as far as the ESP understands them: a script with a
+repeating `Timer.set` and an `MQTT.publish` topic gets the captured EcoFlow
+heartbeat on that topic (warning in the log); any other script does nothing
+(warning in the log on `Script.Start`).
 
 If `identity_mac` is the MAC of a real meter that is still online, both fight
 for the same MQTT client id.
@@ -308,7 +323,7 @@ Behaviour differences to the forwarding proxy:
 - `Shelly.Reboot` is acknowledged but **ignored**.
 - `BLE.SetConfig` / `Sys.SetConfig` are acknowledged without effect.
 - `EMData.GetStatus` returns an error until the source delivers energy counters.
-- Methods the virtual meter does not implement (e.g. `Shelly.GetConfig`) answer `404`; `Script.*` is emulated (see above).
+- Methods the virtual meter does not implement (e.g. `Shelly.GetConfig`) answer `404`; `Script.List/Create/PutCode/Start/Stop` are emulated (see above), other `Script.*` methods answer `404`.
 - `select: - platform: ef_pro3em_proxy` is rejected by config validation.
 - The identity is the ESP's own MAC: a setup onboarded in forwarding mode must be re-onboarded in the app.
 
