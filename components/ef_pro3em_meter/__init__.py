@@ -9,18 +9,22 @@ from esphome.const import (
     CONF_PASSWORD,
     CONF_PLATFORM,
     CONF_PORT,
+    CONF_SENSORS,
     CONF_TIMEOUT,
     CONF_UPDATE_INTERVAL,
     CONF_USERNAME,
 )
 import esphome.final_validate as fv
 
+from .source_sensors import SENSORS_SCHEMA, final_validate_sensors, sensors_to_code
+
 _LOGGER = logging.getLogger(__name__)
 
 # Virtual meter backend for ef_pro3em_proxy: the ESP itself answers the Shelly
 # RPC (BLE + LAN) from an in-RAM em:0 / emdata:0 model instead of forwarding to
-# a real meter. Data sources (Gen1 HTTP, HA sensors) plug in via EmSource
-# (PLAN_B2 / PLAN_B3), the ESP MQTT client via MqttLink (PLAN_B4).
+# a real meter. Data sources plug in via EmSource: Gen1 HTTP (PLAN_B2) and
+# ESPHome / HA sensors (PLAN_B3, source_sensors.py); the ESP MQTT client via
+# MqttLink (PLAN_B4).
 DEPENDENCIES = ["ef_pro3em_proxy"]
 CODEOWNERS = ["@local"]
 MULTI_CONF = False
@@ -112,6 +116,22 @@ def _check_gen1_interval(config):
     return config
 
 
+def _check_update_interval(config):
+    sensors = config.get(CONF_SENSORS)
+    # Margin (review NB4): at most half of stale_timeout, so one slow main-loop
+    # pass cannot let the meter's timeout fire before the next heartbeat.
+    if (
+        sensors is not None
+        and 2 * sensors["update_interval"].total_milliseconds
+        > config[CONF_STALE_TIMEOUT].total_milliseconds
+    ):
+        raise cv.Invalid(
+            "sensors: update_interval must be at most half of stale_timeout "
+            "(the source re-publishes unchanged values at update_interval)"
+        )
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
@@ -137,10 +157,12 @@ CONFIG_SCHEMA = cv.All(
                 STALE_POLICIES, lower=True
             ),
             cv.Exclusive(CONF_SHELLY_GEN1, "source"): GEN1_SCHEMA,
+            cv.Exclusive(CONF_SENSORS, "source"): SENSORS_SCHEMA,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _check_gen1_interval,
     cv.only_on_esp32,
+    _check_update_interval,
 )
 
 
@@ -158,6 +180,8 @@ def _final_validate(config):
             "ef_pro3em_meter: ef_pro3em_proxy 'lan_mode' is not 'proxy', so the "
             "virtual meter answers over BLE only (no HTTP/WebSocket RPC)."
         )
+    if CONF_SENSORS in config:
+        final_validate_sensors(config[CONF_SENSORS], config[CONF_STALE_TIMEOUT])
     return config
 
 
@@ -193,3 +217,6 @@ async def to_code(config):
         if CONF_USERNAME in gen1:
             cg.add(src.set_credentials(gen1[CONF_USERNAME], gen1[CONF_PASSWORD]))
         cg.add(var.set_source(src))
+
+    if CONF_SENSORS in config:
+        await sensors_to_code(var, config[CONF_SENSORS], config[CONF_STALE_TIMEOUT])

@@ -235,11 +235,11 @@ EcoFlow app (BLE) and LAN clients (HTTP/WebSocket, `lan_mode: proxy`) from its
 own `em:0` / `emdata:0` values. BLE is on demand here too (BLE switch, see above). No mDNS discovery, no target select, no
 forwarding.
 
-**Status:** preview. Data source: Shelly 3EM **Gen1** over HTTP
-(`shelly_gen1:`, see below). The example `ef-pro3em-meter.yaml` feeds a fixed
-test sample from a lambda (`id(virt_meter).publish_sample(...)`, behind the
-"Test Feed" switch). Home Assistant sensors and an MQTT connection to the
-EcoFlow cloud are planned.
+**Status:** preview. Data sources: ESPHome / Home Assistant sensors
+(`sensors:`) and Shelly 3EM **Gen1** over HTTP (`shelly_gen1:`), see below.
+The example `ef-pro3em-meter.yaml` feeds a fixed test sample from a lambda
+(`id(virt_meter).publish_sample(...)`, behind the "Test Feed" switch). An
+MQTT connection to the EcoFlow cloud is planned.
 
 **EcoFlow onboarding cannot complete yet:** the app stores the MQTT credentials
 via `MQTT.SetConfig` (they are persisted on the ESP), but `MQTT.GetStatus`
@@ -268,6 +268,83 @@ Behaviour differences to the forwarding proxy:
 the ESP's flash (NVS) and is never logged or returned by `MQTT.GetConfig`. Like
 the LAN RPC in general, `MQTT.SetConfig` has no authentication: any client on
 your LAN can overwrite the stored credentials.
+
+### Data source: ESPHome / Home Assistant sensors (`sensors:`)
+
+Any ESPHome sensor can feed the virtual meter, including Home Assistant
+entities via `platform: homeassistant` (see `ef-pro3em-meter-ha.yaml`).
+
+```yaml
+ef_pro3em_meter:
+  sensors:
+    phase_a: {power: ha_power_l1}   # + optional voltage, current, power_factor,
+    phase_b: {power: ha_power_l2}   #   frequency, energy, energy_returned
+    phase_c: {power: ha_power_l3}
+```
+
+Only one total-power sensor? Use `total_power: <id>` instead of the phase
+blocks (optional `voltage`, `frequency`, `energy`, `energy_returned` next to
+it). All power is then reported on phase a, phases b and c show 0 W.
+
+| Value | Accepted `unit_of_measurement` of the referenced sensor |
+|-------|---------------------------------------------------------|
+| `power` / `total_power` | `W` or `kW` (**required**) |
+| `energy` / `energy_returned` | `Wh` or `kWh` (**required**) |
+| `voltage` | `V` (or none) |
+| `current` | `A`, `mA` (or none = A) |
+| `power_factor` | none (0..1) or `%` |
+| `frequency` | `Hz` (or none) |
+
+- Home Assistant does not send units to ESPHome: declare the unit on each
+  `homeassistant` sensor yourself. A wrong unit is not detectable at runtime.
+- **Sign:** import from the grid is positive. If your sensor uses the other
+  sign, add `filters: - multiply: -1` to it.
+- `energy` must be set for all three phases or none. Without energy sensors,
+  `EMData.GetStatus` answers with an error. A missing `energy_returned` counts as 0.
+- **Publishing:** a power change is published 100 ms after it arrives (so the
+  three phases of one Home Assistant update land in one sample). Unchanged
+  values are re-published every `update_interval` (default `1s`, 200 ms–10 s,
+  at most half of `stale_timeout`).
+- **Unavailable values:** an `unavailable` / `unknown` power entity is
+  tolerated for `stale_timeout`, then the meter is stale (`on_stale`). An
+  unavailable energy entity keeps the last energy counters.
+- **Frozen sensors:** a power sensor that stops publishing without going
+  `unavailable` is detected, too.
+  - Local sensors (any platform other than `homeassistant`) must publish at
+    least once per `stale_timeout`. If one does not, nothing is published
+    and the meter turns stale. That takes up to about 2 × `stale_timeout`
+    (30 s by default). Give local power sensors an `update_interval` well
+    below `stale_timeout`, and avoid filters that drop unchanged values
+    (`delta`, `throttle`, …) on them. A power sensor whose own
+    `update_interval` is not shorter than `stale_timeout` is rejected at
+    validation; most polling platforms default to `60s` when it is not set.
+    Not checked: sensors declared inside another sensor's block (e.g.
+    `pzemac` / `ina219` `power:`) — set that platform's `update_interval`
+    yourself; and push-fed sensors with `update_interval: never` (e.g. a
+    template sensor fed by `sensor.template.publish`), which are only caught
+    at runtime if they stop publishing. Filters (e.g. `heartbeat`) are not
+    considered by the check; if a sensor with a `heartbeat` filter is
+    rejected, give the sensor itself a shorter `update_interval`.
+  - `homeassistant` sensors are exempt from this age check, because Home
+    Assistant sends a value only when it changes. Reference them directly:
+    a `copy` or template sensor around a `homeassistant` sensor counts as a
+    local sensor and turns stale when the Home Assistant value stays constant
+    for `stale_timeout`.
+- **Home Assistant disconnects** (only when a `power` / `total_power`
+  sensor is `homeassistant`): the meter is stale as soon as ESPHome notices the
+  disconnect. That is at once when Home Assistant closes the connection
+  (restart, device disabled). On a silent loss (Home Assistant host loses
+  power or network) ESPHome notices it only through its API keepalive, after
+  up to ~150 s. Until then the last Home Assistant values are served as
+  valid; `stale_timeout` does not shorten this. After a reconnect, the meter
+  stays stale until Home Assistant has sent a fresh value for every power
+  sensor.
+- **Optional values from Home Assistant** (`voltage`, `energy`, …) with local
+  power sensors do not make the meter stale. An `unavailable` value is left
+  out (nominal voltage / frequency, last energy counters held); during a
+  Home Assistant disconnect the last received value stays in use.
+- Sensor filters that drop values (e.g. `throttle`) can also delay an
+  `unavailable` (NaN) state.
 
 ### Data source: Shelly 3EM Gen1 (`shelly_gen1`)
 
@@ -319,6 +396,7 @@ components/ef_pro3em_meter/   virtual meter backend (preview)
 ef-pro3em-proxy.yaml          complete example / reference config (forwarding proxy)
 ef-pro3em-meter.yaml          example config for the virtual meter
 ef-pro3em-meter-gen1.yaml     virtual meter fed by a Shelly 3EM Gen1
+ef-pro3em-meter-ha.yaml       virtual meter fed by Home Assistant sensors
 tests/host/                   host-side unit tests (plain C++, no framework)
 tests/fake_gen1/              stdlib fake Shelly 3EM Gen1 for tests
 ```
