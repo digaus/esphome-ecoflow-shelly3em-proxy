@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include <esp_heap_caps.h>
 
 // ESP-IDF mdns (linked because the node has `mdns:` enabled)
 #include <mdns.h>
@@ -965,6 +966,25 @@ void EfPro3emProxy::release_advertising_() {
 // ===========================================================================
 // BLE on demand + stack lifecycle (PLAN_B1b)
 // ===========================================================================
+uint32_t EfPro3emProxy::largest_internal_block() {
+  return static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
+void EfPro3emProxy::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
+                                        esp_ble_gatts_cb_param_t *param) {
+  (void) gatts_if;
+  if (event == ESP_GATTS_CONNECT_EVT) {
+    const uint8_t *a = param->connect.remote_bda;
+    ESP_LOGI(TAG, "BLE central connected: %02X:%02X:%02X:%02X:%02X:%02X (%s address, conn_id %u)", a[0], a[1], a[2],
+             a[3], a[4], a[5], param->connect.ble_addr_type == BLE_ADDR_TYPE_PUBLIC ? "public" : "random",
+             (unsigned) param->connect.conn_id);
+  } else if (event == ESP_GATTS_DISCONNECT_EVT) {
+    const uint8_t *a = param->disconnect.remote_bda;
+    ESP_LOGI(TAG, "BLE central disconnected: %02X:%02X:%02X:%02X:%02X:%02X (reason 0x%02X)", a[0], a[1], a[2], a[3],
+             a[4], a[5], (unsigned) param->disconnect.reason);
+  }
+}
+
 void EfPro3emProxy::request_ble(bool on) {
   ESP_LOGD(TAG, "BLE %s requested", on ? "on" : "off");
   this->ble_demand_.request(on);
@@ -994,10 +1014,26 @@ void EfPro3emProxy::ble_demand_tick_() {
   const uint32_t now = App.get_loop_component_start_time();
   const bool active = ble->is_active();
   const uint8_t clients = (active && this->server_ != nullptr) ? this->server_->get_client_count() : 0;
-  switch (this->ble_demand_.tick(now, active, clients)) {
+  const uint32_t block = this->ble_demand_.enable_due(active) ? largest_internal_block() : UINT32_MAX;
+  switch (this->ble_demand_.tick(now, active, clients, block)) {
     case BleCmd::ENABLE:
-      ESP_LOGI(TAG, "BLE on");
+      ESP_LOGI(TAG, "BLE on (heap: free %u B, max block %u B, min free %u B; enable needs a block >= %u B)",
+               (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block,
+               (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned) BleDemand::ENABLE_MIN_BLOCK);
       ble->enable();
+      break;
+    case BleCmd::REFUSE:
+      ESP_LOGW(TAG,
+               "BLE on refused: largest free heap block %u B < %u B (heap free %u B). BLE stays off; free memory "
+               "(stop the MQTT session, close WebSocket clients) or restart, then switch BLE on again",
+               (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
+               (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      // Cancel only an external ble.enable queued in the same loop pass: ENABLE -> DISABLED;
+      // a no-op when DISABLED (ble.cpp request_state_). The always-mode boot enable never gets here.
+      ble->disable();
+      // Publish OFF even if OFF was published last: the UI showed ON optimistically.
+      this->ble_pub_valid_ = false;
       break;
     case BleCmd::BEGIN_STOP: {
       if (this->ble_demand_.take_auto_off()) {
@@ -1034,6 +1070,9 @@ void EfPro3emProxy::publish_ble_state_() {
 
 void EfPro3emProxy::on_ble_up_() {
   this->ble_up_ = true;
+  ESP_LOGI(TAG, "BLE up (heap: free %u B, max block %u B, min free %u B)",
+           (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) largest_internal_block(),
+           (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
   // No local-MTU call: Bluedroid's gatt_init() sets GATT_MAX_MTU_SIZE (517) on
   // every stack start, which is what every onboarding so far ran with (the
   // former esp_ble_gatt_set_local_mtu(500) in setup() always failed because the
@@ -1070,11 +1109,13 @@ void EfPro3emProxy::on_ble_down_() {
 std::string EfPro3emProxy::status_string() const {
   const BleState bs = this->ble_demand_.state();
   const bool ble_off = bs == BleState::OFF || bs == BleState::STOPPING || bs == BleState::DISABLING;
+  const char *off_prefix =
+      (bs == BleState::OFF && this->ble_demand_.refused()) ? "BLE refused (low memory) - " : "BLE off - ";
 #ifdef USE_EF_RPC_BACKEND
   if (this->backend_ != nullptr) {
     std::string v = "Virtual " + this->ef_name_ + " (" + this->backend_->status_detail() + ")";
     if (ble_off)
-      return "BLE off - " + v;
+      return off_prefix + v;
     return this->ble_paused_ ? "BLE paused (WiFi down) - " + v : v;
   }
 #endif
@@ -1090,7 +1131,7 @@ std::string EfPro3emProxy::status_string() const {
         " found)";
   }
   if (ble_off)
-    return "BLE off - " + s;
+    return off_prefix + s;
   if (this->ble_paused_)
     return "BLE paused (WiFi down) - " + s;
   return s;
@@ -1098,6 +1139,8 @@ std::string EfPro3emProxy::status_string() const {
 
 std::string EfPro3emProxy::status_short() const {
   const BleState bs = this->ble_demand_.state();
+  if (bs == BleState::OFF && this->ble_demand_.refused())
+    return "BLE refused (low memory)";
   if (bs == BleState::OFF || bs == BleState::STOPPING || bs == BleState::DISABLING)
     return "BLE off";
   if (this->ble_paused_)

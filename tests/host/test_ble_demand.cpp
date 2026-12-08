@@ -250,6 +250,101 @@ int main() {
     CHECK(d.tick(0xFFFFFF00u + 999u, true, 0) == BleCmd::NONE);   // wraps past 0
     CHECK(d.tick(0xFFFFFF00u + 1000u, true, 0) == BleCmd::BEGIN_STOP);
   }
+  // --- PLAN_B4 Task 5a: ENABLE refused below ENABLE_MIN_BLOCK; switch follows; no retry ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    CHECK(!d.enable_due(false));  // nobody asked
+    d.request(true);
+    CHECK(d.enable_due(false));
+    CHECK(!d.enable_due(true));  // stack already active: adoption, not an enable
+    CHECK(d.tick(100, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::REFUSE);
+    CHECK(d.state() == BleState::OFF);
+    CHECK(!d.wanted());  // the proxy publishes OFF
+    CHECK(d.refused());
+    CHECK(!d.enable_due(false));
+    CHECK(d.tick(200, false, 0, 1000000) == BleCmd::NONE);  // no retry, even with enough heap later
+    CHECK(d.tick(5000, false, 0, 1000000) == BleCmd::NONE);
+    CHECK(d.state() == BleState::OFF);
+    CHECK(d.refused());  // the reason stays visible until the next request
+    CHECK(d.remaining_ms(5000) == 0);
+  }
+  // --- boundary: exactly ENABLE_MIN_BLOCK enables; the 3-argument tick() is unguarded ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, BleDemand::ENABLE_MIN_BLOCK) == BleCmd::ENABLE);
+    CHECK(!d.refused());
+    BleDemand e;
+    e.configure(true, MIN10);
+    e.request(true);
+    CHECK(e.tick(0, false, 0) == BleCmd::ENABLE);
+  }
+  // --- a new switch-on after a refusal tries exactly once more ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 0) == BleCmd::REFUSE);
+    d.request(true);
+    CHECK(!d.refused());  // a new request clears the reason
+    CHECK(d.tick(10, false, 0, 0) == BleCmd::REFUSE);  // still too little: refused again
+    CHECK(d.tick(20, false, 0, 0) == BleCmd::NONE);
+    d.request(true);
+    CHECK(d.tick(30, false, 0, BleDemand::ENABLE_MIN_BLOCK) == BleCmd::ENABLE);
+    CHECK(d.state() == BleState::STARTING);
+    CHECK(d.tick(40, true, 0, 0) == BleCmd::NONE);  // only OFF -> ENABLE is gated
+    CHECK(d.state() == BleState::ON);
+  }
+  // --- switching off after a refusal clears the reason ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 0) == BleCmd::REFUSE);
+    d.request(false);
+    CHECK(!d.refused());
+    CHECK(d.tick(10, false, 0, 0) == BleCmd::NONE);
+    CHECK(d.state() == BleState::OFF);
+  }
+  // --- always: state-machine contract (REFUSE when the first tick sees no stack and too little heap;
+  //     no retry; later adoption). On the device the boot enable is adopted: esp32_ble brings the
+  //     stack up before the proxy's first tick, so this REFUSE does not occur at boot ---
+  {
+    BleDemand d;
+    d.configure(false, MIN10);
+    CHECK(d.wanted());
+    CHECK(d.enable_due(false));
+    CHECK(d.tick(0, false, 0, 0) == BleCmd::REFUSE);
+    CHECK(!d.wanted());
+    CHECK(d.refused());
+    CHECK(!d.enable_due(false));
+    CHECK(d.tick(10, false, 0, 1000000) == BleCmd::NONE);  // stack stays off (cancelled), no retry
+    CHECK(d.tick(5000, false, 0, 1000000) == BleCmd::NONE);
+    CHECK(d.state() == BleState::OFF);
+    CHECK(d.refused());
+    // A stack brought up later by someone else (an external ble.enable) is still adopted.
+    CHECK(d.tick(6000, true, 0, 0) == BleCmd::NONE);
+    CHECK(d.state() == BleState::ON);
+    CHECK(d.wanted());
+    CHECK(!d.refused());
+  }
+  // --- switch on again while stopping: the re-enable from OFF is gated too ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.request(true);
+    d.tick(0, false, 0);
+    d.tick(0, true, 0);
+    d.request(false);
+    CHECK(d.tick(10, true, 0) == BleCmd::BEGIN_STOP);
+    d.request(true);
+    CHECK(d.tick(20, true, 0) == BleCmd::DISABLE);
+    CHECK(d.tick(30, false, 0) == BleCmd::NONE);  // OFF
+    CHECK(d.tick(40, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::REFUSE);
+    CHECK(!d.wanted());
+  }
 
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");

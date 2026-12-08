@@ -121,6 +121,13 @@ class EfPro3emProxy : public Component {
   const char *ble_state() const { return BleDemand::state_str(this->ble_demand_.state()); }
   // Seconds until the on_demand auto-off, 0 if none is pending.
   uint32_t ble_off_in_s() const;
+  // True while a BLE switch-on stays refused for low heap (PLAN_B4 Task 5a).
+  bool ble_refused() const { return this->ble_demand_.refused(); }
+  // heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL); also used by test lambdas.
+  static uint32_t largest_internal_block();
+  // esp32_ble GATTS events (dispatched on the main loop by esp32_ble): logs the
+  // address of each central that connects / disconnects (PLAN_B4 Task 5a).
+  void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
 
   // Trigger an mDNS scan now (also called periodically).
   void rescan();

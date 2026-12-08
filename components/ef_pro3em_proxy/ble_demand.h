@@ -17,6 +17,7 @@ enum class BleCmd : uint8_t {
   ENABLE,      // call esp32_ble::global_ble->enable()
   BEGIN_STOP,  // release our advertising reference + close all BLE clients
   DISABLE,     // call esp32_ble::global_ble->disable()
+  REFUSE,      // PLAN_B4 Task 5a: ENABLE refused (largest free heap block < ENABLE_MIN_BLOCK); wanted -> false, no retry
 };
 
 enum class BleState : uint8_t { OFF, STARTING, ON, STOPPING, DISABLING };
@@ -31,6 +32,15 @@ class BleDemand {
   // was cancelled (external ble.disable) -> adopt OFF. esp32_ble brings the
   // stack up synchronously in its next loop(), so 2 s is far above normal.
   static constexpr uint32_t START_GRACE_MS = 2000;
+  // PLAN_B4 Task 5a (Human decision 2026-12-08): an ENABLE needs at least this
+  // largest free internal heap block. Bluedroid asserts on its own failure path
+  // when the host init runs out of heap (BTU_StartUp -> BTU_ShutDown ->
+  // l2c_free_p_lcb_pool, gate log 2026-12-08: failed at a 26.6 KB largest block);
+  // enables after boot (~100 KB) worked. ~47 KB (free heap 76408 -> 29248 B) is an
+  // upper bound measured together with an MQTT session that was just starting
+  // (conjecture: the bring-up alone needs less). Initial value; calibrated on the
+  // device and checked at the threshold on a fragmented heap (Task 5a Step 8, C5).
+  static constexpr uint32_t ENABLE_MIN_BLOCK = 48 * 1024;
 
   // on_demand: BLE is off after boot and turns itself off after timeout_ms
   // without a connected client (0 = never). always: BLE is wanted after boot,
@@ -42,20 +52,35 @@ class BleDemand {
   }
 
   // Switch / API request. Latched; evaluated by tick().
-  void request(bool on) { this->wanted_ = on; }
+  // Clears a refusal (the next tick decides again).
+  void request(bool on) {
+    this->wanted_ = on;
+    this->refused_ = false;
+  }
 
   // Once per loop. active: esp32_ble is_active(); clients: connected BLE
   // clients (0 while the stack is off).
-  BleCmd tick(uint32_t now, bool active, uint8_t clients) {
+  // largest_block: heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), read by the
+  // caller only while enable_due() (UINT32_MAX = not read / unguarded).
+  BleCmd tick(uint32_t now, bool active, uint8_t clients, uint32_t largest_block = UINT32_MAX) {
     switch (this->state_) {
       case BleState::OFF:
         if (active) {  // brought up by someone else (or still up from boot): adopt it
           this->state_ = BleState::ON;
           this->wanted_ = true;
           this->idle_since_ = now;
+          this->refused_ = false;
           return BleCmd::NONE;
         }
         if (this->wanted_) {
+          if (largest_block < ENABLE_MIN_BLOCK) {
+            // Do not start Bluedroid on a fragmented heap (it asserts when its host
+            // init fails). Latched off: no retry loop; the next request() tries again.
+            this->wanted_ = false;
+            this->refused_ = true;
+            return BleCmd::REFUSE;
+          }
+          this->refused_ = false;
           this->state_ = BleState::STARTING;
           this->start_at_ = now;
           return BleCmd::ENABLE;
@@ -129,6 +154,10 @@ class BleDemand {
 
   BleState state() const { return this->state_; }
   bool wanted() const { return this->wanted_; }
+  // True after a refused ENABLE until the next request() or an adopted stack.
+  bool refused() const { return this->refused_; }
+  // The next tick() would ENABLE (or REFUSE): only then the caller reads the heap.
+  bool enable_due(bool active) const { return this->state_ == BleState::OFF && !active && this->wanted_; }
   // True once after an auto-off was decided (for the log line); reading clears it.
   bool take_auto_off() {
     bool v = this->auto_off_;
@@ -164,6 +193,7 @@ class BleDemand {
   bool on_demand_{false};
   bool wanted_{true};
   bool auto_off_{false};
+  bool refused_{false};
   uint32_t timeout_ms_{0};
   uint32_t idle_since_{0};
   uint32_t stop_start_{0};

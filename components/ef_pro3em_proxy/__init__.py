@@ -151,6 +151,10 @@ async def to_code(config):
 
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
+    # PLAN_B4 Task 5a: GATTS events on the main loop -> log the central's address.
+    # esp32_ble is present: esp32_ble_server (a DEPENDENCY) requires it.
+    ble = await cg.get_variable(CORE.config["esp32_ble"][CONF_ID])
+    esp32_ble.register_gatts_event_handler(ble, var)
 
     cg.add(var.set_rescan_interval(config[CONF_RESCAN_INTERVAL]))
     cg.add(var.set_ef_model(config[CONF_EF_MODEL]))
