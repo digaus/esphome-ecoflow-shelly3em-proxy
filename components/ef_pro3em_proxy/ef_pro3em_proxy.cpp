@@ -7,6 +7,7 @@
 
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#include "esphome/core/preferences_rtc.h"
 #include "esphome/components/network/util.h"
 #ifdef USE_WIFI
 #include "esphome/components/wifi/wifi_component.h"
@@ -20,6 +21,8 @@
 #include <cstdio>
 #include <algorithm>
 #include <esp_heap_caps.h>
+#include <esp_attr.h>
+#include <esp_system.h>
 
 // ESP-IDF mdns (linked because the node has `mdns:` enabled)
 #include <mdns.h>
@@ -46,6 +49,30 @@ static constexpr uint32_t MQTT_REBOOT_HOLD_MS = 10000;  // no MQTT poll this lon
 static constexpr uint32_t WIFI_DOWN_BLE_PAUSE_MS = 2000;
 // While BLE is paused, re-close any (late or not yet closed) client this often.
 static constexpr uint32_t BLE_PAUSED_CLOSE_RETRY_MS = 1000;
+// PLAN_B4 Task 5b: delay between a RESTART decision and App.safe_reboot(), so the
+// web_server / API answer to the switch-on and the WARN line still go out.
+static constexpr uint32_t BLE_RESTART_DELAY_MS = 1000;
+// "Switch BLE on after this restart" flag (Task 5b). RTC_NOINIT memory survives a
+// software restart (esp_restart) but not a power loss, and needs no flash write.
+// Checksummed like ESPHome's own RTC records (mqtt_client.cpp session fingerprint),
+// so power-on garbage reads as "not set".
+static RTC_NOINIT_ATTR uint32_t s_ble_restart_flag[2];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+static constexpr uint32_t BLE_RESTART_FLAG_TYPE = fnv1a_hash("ef_pro3em_ble_restart_v1");
+static constexpr uint32_t BLE_RESTART_MAGIC = 0x424C4552;  // "BLER"
+
+static void set_ble_restart_flag(bool on) {
+  const uint32_t v = on ? BLE_RESTART_MAGIC : 0;
+  rtc_pref_encode(s_ble_restart_flag, BLE_RESTART_FLAG_TYPE, 1, reinterpret_cast<const uint8_t *>(&v), sizeof(v));
+}
+
+// Reads and clears the flag: a crash during the flagged boot does not repeat it.
+static bool take_ble_restart_flag() {
+  uint32_t v = 0;
+  const bool ok =
+      rtc_pref_decode(s_ble_restart_flag, BLE_RESTART_FLAG_TYPE, 1, reinterpret_cast<uint8_t *>(&v), sizeof(v));
+  set_ble_restart_flag(false);
+  return ok && v == BLE_RESTART_MAGIC;
+}
 #ifdef USE_EF_LAN_RPC
 static constexpr uint32_t NOTIFY_BACKOFF_MS = 5000;
 #endif
@@ -95,10 +122,20 @@ void EfPro3emProxy::setup() {
   // BLE on demand: esp32_ble::setup() (priority BLUETOOTH, before us) only queued
   // the stack start (state ENABLE); disable() cancels it before the stack runs.
   this->ble_demand_.configure(this->ble_mode_ == BleMode::ON_DEMAND, this->ble_timeout_);
+  // PLAN_B4 Task 5b: a refused runtime switch-on restarts the device (BleCmd::RESTART).
+  this->ble_demand_.allow_restart(true);
   if (this->ble_mode_ == BleMode::ON_DEMAND && esp32_ble::global_ble != nullptr) {
     esp32_ble::global_ble->disable();
     ESP_LOGI(TAG, "BLE on demand: off until switched on (auto-off after %u s without a client, 0 = never)",
              (unsigned) (this->ble_timeout_ / 1000));
+  }
+  // PLAN_B4 Task 5b: the previous boot restarted for memory -> BLE on as if switched
+  // on. The first loop's heap guard decides; a refusal there is final (loop protection,
+  // BleDemand::boot_with_ble). take_ble_restart_flag() always runs (clears the flag).
+  if (take_ble_restart_flag() && esp32_ble::global_ble != nullptr) {
+    this->ble_restart_boot_ = true;
+    this->ble_demand_.boot_with_ble();
+    ESP_LOGW(TAG, "BLE: restarted for memory, switching BLE on (no further restart if it is refused again)");
   }
 
 #ifdef USE_EF_RPC_BACKEND
@@ -1049,6 +1086,12 @@ void EfPro3emProxy::ble_demand_tick_() {
                (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block,
                (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                (unsigned) BleDemand::ENABLE_MIN_BLOCK);
+      if (this->ble_restart_boot_ && this->boot_ble_result_ == 0) {  // PLAN_B4 Task 5b: boot report
+        this->boot_ble_result_ = 1;
+        this->boot_ble_at_ms_ = now;
+        this->boot_ble_free_ = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        this->boot_ble_block_ = block;
+      }
       ble->enable();
       break;
     case BleCmd::REFUSE:
@@ -1057,9 +1100,28 @@ void EfPro3emProxy::ble_demand_tick_() {
                "(stop the MQTT session, close WebSocket clients) or restart, then switch BLE on again",
                (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
                (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      if (this->ble_restart_boot_ && this->boot_ble_result_ == 0) {  // PLAN_B4 Task 5b: boot report
+        this->boot_ble_result_ = 2;
+        this->boot_ble_at_ms_ = now;
+        this->boot_ble_block_ = block;
+      }
+      if (this->ble_restart_boot_)
+        ESP_LOGW(TAG, "BLE: this boot already followed a restart for memory; not restarting again");
       // Cancel only an external ble.enable queued in the same loop pass: ENABLE -> DISABLED;
       // a no-op when DISABLED (ble.cpp request_state_). The always-mode boot enable never gets here.
       ble->disable();
+      break;
+    case BleCmd::RESTART:
+      ESP_LOGW(TAG,
+               "BLE on: largest free heap block %u B < %u B (heap free %u B, min free %u B). Restarting in %u ms; "
+               "BLE comes on after the restart",
+               (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
+               (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned) BLE_RESTART_DELAY_MS);
+      set_ble_restart_flag(true);
+      // As for REFUSE: cancel an external ble.enable queued in the same loop pass.
+      ble->disable();
+      this->set_timeout("ble_mem_restart", BLE_RESTART_DELAY_MS, []() { App.safe_reboot(); });
       break;
     case BleCmd::BEGIN_STOP: {
       if (this->ble_demand_.take_auto_off()) {
@@ -1096,6 +1158,8 @@ void EfPro3emProxy::publish_ble_state_() {
 
 void EfPro3emProxy::on_ble_up_() {
   this->ble_up_ = true;
+  if (this->ble_restart_boot_ && this->boot_ble_up_ms_ == 0)
+    this->boot_ble_up_ms_ = millis();  // PLAN_B4 Task 5b: boot report
   ESP_LOGI(TAG, "BLE up (heap: free %u B, max block %u B, min free %u B)",
            (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) largest_internal_block(),
            (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
@@ -1135,8 +1199,9 @@ void EfPro3emProxy::on_ble_down_() {
 std::string EfPro3emProxy::status_string() const {
   const BleState bs = this->ble_demand_.state();
   const bool ble_off = bs == BleState::OFF || bs == BleState::STOPPING || bs == BleState::DISABLING;
-  const char *off_prefix =
-      (bs == BleState::OFF && this->ble_demand_.refused()) ? "BLE refused (low memory) - " : "BLE off - ";
+  const char *off_prefix = this->ble_demand_.restart_pending()                         ? "BLE: restarting for memory - "
+                           : (bs == BleState::OFF && this->ble_demand_.refused()) ? "BLE refused (low memory) - "
+                                                                                  : "BLE off - ";
 #ifdef USE_EF_RPC_BACKEND
   if (this->backend_ != nullptr) {
     std::string v = "Virtual " + this->ef_name_ + " (" + this->backend_->status_detail() + ")";
@@ -1164,6 +1229,8 @@ std::string EfPro3emProxy::status_string() const {
 }
 
 std::string EfPro3emProxy::status_short() const {
+  if (this->ble_demand_.restart_pending())
+    return "BLE: restarting for memory";
   const BleState bs = this->ble_demand_.state();
   if (bs == BleState::OFF && this->ble_demand_.refused())
     return "BLE refused (low memory)";
@@ -1178,6 +1245,38 @@ std::string EfPro3emProxy::status_short() const {
   if (!this->target_instance_.empty())
     return "Advertising";
   return this->meters_.empty() ? "Searching" : "Idle";
+}
+
+// PLAN_B4 Task 5b: short names, indexed by esp_reset_reason_t (esp_system.h:24-39, ESP-IDF 5.5.6).
+static const char *const RESET_NAMES[] = {"unknown",  "poweron",  "ext",       "sw",         "panic", "int_wdt",
+                                          "task_wdt", "wdt",      "deepsleep", "brownout",   "sdio",  "usb",
+                                          "jtag",     "efuse",    "pwr_glitch", "cpu_lockup"};
+
+std::string EfPro3emProxy::boot_ble_report() const {
+  const unsigned r = (unsigned) esp_reset_reason();
+  std::string s = "reset ";
+  s += r < sizeof(RESET_NAMES) / sizeof(RESET_NAMES[0]) ? RESET_NAMES[r] : "unknown";
+  s += "; ";
+  if (!this->ble_restart_boot_)
+    return s + "normal boot";
+  char buf[128];
+  if (this->boot_ble_result_ == 1) {
+    if (this->boot_ble_up_ms_ != 0) {
+      snprintf(buf, sizeof(buf), "restart boot: BLE on at %u ms (free %u B, block %u B), up at %u ms",
+               (unsigned) this->boot_ble_at_ms_, (unsigned) this->boot_ble_free_, (unsigned) this->boot_ble_block_,
+               (unsigned) this->boot_ble_up_ms_);
+    } else {
+      snprintf(buf, sizeof(buf), "restart boot: BLE on at %u ms (free %u B, block %u B), not up yet",
+               (unsigned) this->boot_ble_at_ms_, (unsigned) this->boot_ble_free_, (unsigned) this->boot_ble_block_);
+    }
+    return s + buf;
+  }
+  if (this->boot_ble_result_ == 2) {
+    snprintf(buf, sizeof(buf), "restart boot: refused at %u ms (block %u B), no further restart",
+             (unsigned) this->boot_ble_at_ms_, (unsigned) this->boot_ble_block_);
+    return s + buf;
+  }
+  return s + "restart boot: enable pending";
 }
 
 bool EfPro3emProxy::select_target(const std::string &instance) {

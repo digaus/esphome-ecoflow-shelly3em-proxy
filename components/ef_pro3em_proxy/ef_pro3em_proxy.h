@@ -132,6 +132,14 @@ class EfPro3emProxy : public Component {
     return ble_quiets_em(this->ble_mode_ == BleMode::ON_DEMAND, this->ble_demand_.state(), active,
                          this->ble_demand_.wanted());
   }
+  // PLAN_B4 Task 5b: why this boot happened and what its BLE start did, readable once
+  // WiFi / the API are up (boot-time log lines are not in the API log stream). Starts
+  // with "reset <reason>; " (esp_reset_reason(): sw, panic, int_wdt, task_wdt, wdt,
+  // brownout, poweron, ...), then "normal boot", or for a boot after a restart for memory
+  // "restart boot: BLE on at T ms (free F B, block B B), up at U ms" / "restart boot:
+  // refused at T ms (block B B), no further restart" / "restart boot: enable pending".
+  // The gate YAML shows it as a 5 s template text sensor.
+  std::string boot_ble_report() const;
   // heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL); also used by test lambdas.
   static uint32_t largest_internal_block();
   // esp32_ble GATTS events (dispatched on the main loop by esp32_ble): logs the
@@ -216,6 +224,12 @@ class EfPro3emProxy : public Component {
   bool ble_fail_logged_{false};
   bool ble_pub_valid_{false};
   bool ble_pub_state_{false};
+  bool ble_restart_boot_{false};  // PLAN_B4 Task 5b: this boot followed a restart for memory
+  uint8_t boot_ble_result_{0};    // PLAN_B4 Task 5b: flagged boot: 0 = no decision yet, 1 = ENABLE, 2 = REFUSE
+  uint32_t boot_ble_at_ms_{0};    // millis() of that decision
+  uint32_t boot_ble_free_{0};     // heap free at that decision
+  uint32_t boot_ble_block_{0};    // largest free block at that decision
+  uint32_t boot_ble_up_ms_{0};    // millis() of the first BLE up in a flagged boot (0 = not yet)
 #ifdef USE_SWITCH
   switch_::Switch *ble_switch_{nullptr};
 #endif

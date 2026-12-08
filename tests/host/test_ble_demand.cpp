@@ -382,6 +382,182 @@ int main() {
     CHECK(!ble_quiets_em(true, r.state(), false, r.wanted()));
   }
 
+  // --- PLAN_B4 Task 5b: default (allow_restart not called) keeps the Task 5a refusal ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    CHECK(!d.restart_allowed());
+    d.request(true);
+    CHECK(d.tick(0, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::REFUSE);
+    CHECK(!d.restart_pending());
+  }
+  // --- runtime switch-on below the threshold -> RESTART once; wanted stays true; committed ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    CHECK(d.restart_allowed());
+    d.request(true);
+    CHECK(d.enable_due(false));
+    CHECK(d.tick(100, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::RESTART);
+    CHECK(d.restart_pending());
+    CHECK(d.wanted());  // the switch shows on: BLE comes up after the restart
+    CHECK(!d.refused());
+    CHECK(d.state() == BleState::OFF);
+    CHECK(!d.enable_due(false));  // no second heap read while the restart is pending
+    CHECK(d.tick(200, false, 0, 1000000) == BleCmd::NONE);
+    d.request(false);  // ignored: the restart is committed
+    CHECK(d.wanted());
+    CHECK(d.restart_pending());
+    CHECK(d.tick(300, false, 0, 0) == BleCmd::NONE);
+    CHECK(d.tick(400, true, 0, 0) == BleCmd::NONE);  // not even an adoption
+    CHECK(d.state() == BleState::OFF);
+    CHECK(d.remaining_ms(400) == 0);
+  }
+  // --- enough heap: a runtime switch-on enables as before; exactly ENABLE_MIN_BLOCK is enough ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, BleDemand::ENABLE_MIN_BLOCK) == BleCmd::ENABLE);
+    CHECK(!d.restart_pending());
+  }
+  // --- flagged boot (on_demand): wanted at once, guarded ENABLE, normal on_demand timeout;
+  //     the restart helped, so a later refused switch-on may restart again ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    CHECK(d.wanted());
+    CHECK(!d.refused());
+    CHECK(d.enable_due(false));
+    CHECK(d.tick(50, false, 0, 100000) == BleCmd::ENABLE);
+    CHECK(d.tick(500, true, 0) == BleCmd::NONE);
+    CHECK(d.state() == BleState::ON);
+    CHECK(d.remaining_ms(500) == MIN10);
+    CHECK(d.tick(500 + MIN10 - 1, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(500 + MIN10, true, 0) == BleCmd::BEGIN_STOP);  // auto-off like after a switch-on
+    CHECK(d.take_auto_off());
+    CHECK(d.tick(501 + MIN10, true, 0) == BleCmd::DISABLE);
+    CHECK(d.tick(502 + MIN10, false, 0) == BleCmd::NONE);
+    CHECK(d.state() == BleState::OFF);
+    CHECK(d.restart_allowed());
+    d.request(true);
+    CHECK(d.tick(503 + MIN10, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::RESTART);
+  }
+  // --- flagged boot: a client holds the timer as usual ---
+  {
+    BleDemand d;
+    d.configure(true, 1000);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    CHECK(d.tick(10, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(900, true, 1) == BleCmd::NONE);   // client connected: idle_since = 900
+    CHECK(d.tick(1500, true, 1) == BleCmd::NONE);  // still connected
+    CHECK(d.tick(1600, true, 0) == BleCmd::NONE);  // disconnected: idle since 1500
+    CHECK(d.tick(2500, true, 0) == BleCmd::BEGIN_STOP);
+  }
+  // --- loop protection: the enable after a restart for memory is refused -> REFUSE,
+  //     no further RESTART in this boot (also not for a later switch-on) ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    CHECK(d.tick(50, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::REFUSE);
+    CHECK(!d.restart_pending());
+    CHECK(d.refused());
+    CHECK(!d.wanted());
+    CHECK(!d.restart_allowed());  // latched for this boot
+    CHECK(d.tick(60, false, 0, 1000000) == BleCmd::NONE);  // no retry
+    d.request(true);
+    CHECK(d.tick(70, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::REFUSE);  // plain refusal
+    CHECK(!d.restart_pending());
+    CHECK(d.refused());
+    d.request(true);
+    CHECK(d.tick(80, false, 0, BleDemand::ENABLE_MIN_BLOCK) == BleCmd::ENABLE);  // enough heap: works
+  }
+  // --- loop protection holds even if a switch-on arrives before the first tick of a flagged boot ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    d.request(true);
+    CHECK(d.tick(10, false, 0, 0) == BleCmd::REFUSE);
+    CHECK(!d.restart_allowed());
+  }
+  // --- flagged boot switched off before its first tick: no boot try any more, so a later
+  //     switch-on is a runtime request and may restart (plan review cycle 9 NB 7) ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    d.request(false);
+    CHECK(d.tick(0, false, 0) == BleCmd::NONE);
+    CHECK(d.state() == BleState::OFF);
+    CHECK(d.restart_allowed());
+    d.request(true);
+    CHECK(d.tick(10, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::RESTART);
+    CHECK(ble_quiets_em(true, d.state(), false, d.wanted()));  // em data stays paused until the restart
+  }
+  // --- always: the boot want is not a switch request -> REFUSE (never RESTART) + loop protection ---
+  {
+    BleDemand d;
+    d.configure(false, MIN10);
+    d.allow_restart(true);
+    CHECK(d.tick(0, false, 0, 0) == BleCmd::REFUSE);
+    CHECK(!d.restart_allowed());
+    CHECK(!d.restart_pending());
+  }
+  // --- always: boot stack adopted; a runtime switch-on after a switch-off restarts ---
+  {
+    BleDemand d;
+    d.configure(false, MIN10);
+    d.allow_restart(true);
+    CHECK(d.tick(0, true, 0) == BleCmd::NONE);  // esp32_ble brought the stack up first: adopted
+    CHECK(d.state() == BleState::ON);
+    CHECK(d.restart_allowed());
+    d.request(false);
+    CHECK(d.tick(10, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(20, true, 0) == BleCmd::DISABLE);
+    CHECK(d.tick(30, false, 0) == BleCmd::NONE);
+    d.request(true);
+    CHECK(d.tick(40, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::RESTART);
+    CHECK(d.wanted());
+  }
+  // --- always + flagged boot: the boot stack is adopted; no auto-off; restart stays allowed ---
+  {
+    BleDemand d;
+    d.configure(false, MIN10);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    CHECK(d.tick(0, true, 0) == BleCmd::NONE);
+    CHECK(d.state() == BleState::ON);
+    CHECK(d.remaining_ms(0) == 0);
+    CHECK(d.restart_allowed());
+  }
+  // --- switch on again while stopping: the re-enable from OFF restarts on a fragmented heap ---
+  {
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.request(true);
+    d.tick(0, false, 0);
+    d.tick(0, true, 0);
+    d.request(false);
+    CHECK(d.tick(10, true, 0) == BleCmd::BEGIN_STOP);
+    d.request(true);
+    CHECK(d.tick(20, true, 0) == BleCmd::DISABLE);
+    CHECK(d.tick(30, false, 0) == BleCmd::NONE);  // OFF
+    CHECK(d.tick(40, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::RESTART);
+    CHECK(d.wanted());
+  }
+
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

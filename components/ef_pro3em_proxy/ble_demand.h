@@ -18,6 +18,7 @@ enum class BleCmd : uint8_t {
   BEGIN_STOP,  // release our advertising reference + close all BLE clients
   DISABLE,     // call esp32_ble::global_ble->disable()
   REFUSE,      // PLAN_B4 Task 5a: ENABLE refused (largest free heap block < ENABLE_MIN_BLOCK); wanted -> false, no retry
+  RESTART,     // PLAN_B4 Task 5b: ENABLE refused, restart allowed: set the boot flag and restart; wanted stays true
 };
 
 enum class BleState : uint8_t { OFF, STARTING, ON, STOPPING, DISABLING };
@@ -58,8 +59,31 @@ class BleDemand {
   // Switch / API request. Latched; evaluated by tick().
   // Clears a refusal (the next tick decides again).
   void request(bool on) {
+    if (this->restart_pending_)
+      return;  // PLAN_B4 Task 5b: the restart is committed (BLE comes up after it)
     this->wanted_ = on;
     this->refused_ = false;
+    this->requested_ = on;
+    if (!on)
+      this->boot_try_ = false;  // PLAN_B4 Task 5b: a flagged-boot want switched off is no boot try any more
+  }
+
+  // PLAN_B4 Task 5b (Human decision 2026-12-08): a switch-on that is refused for low
+  // heap returns RESTART instead of REFUSE; the proxy then restarts the device, which
+  // comes up with BLE on (boot_with_ble()). Off by default (Task 5a behaviour); the
+  // proxy turns it on in setup(). Only for request(true): the always-mode boot want
+  // and the flagged boot never restart.
+  void allow_restart(bool on) { this->restart_ok_ = on; }
+
+  // PLAN_B4 Task 5b: the previous boot restarted for memory. BLE is wanted as if the
+  // switch had been turned on (same heap guard on the next tick, same on_demand
+  // timeout once ON). Loop protection: if this enable is refused, the result is
+  // REFUSE, and no RESTART is returned for the rest of this boot.
+  void boot_with_ble() {
+    this->wanted_ = true;
+    this->refused_ = false;
+    this->requested_ = false;
+    this->boot_try_ = true;
   }
 
   // Once per loop. active: esp32_ble is_active(); clients: connected BLE
@@ -67,6 +91,8 @@ class BleDemand {
   // largest_block: heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), read by the
   // caller only while enable_due() (UINT32_MAX = not read / unguarded).
   BleCmd tick(uint32_t now, bool active, uint8_t clients, uint32_t largest_block = UINT32_MAX) {
+    if (this->restart_pending_)
+      return BleCmd::NONE;  // PLAN_B4 Task 5b: committed, the device restarts
     switch (this->state_) {
       case BleState::OFF:
         if (active) {  // brought up by someone else (or still up from boot): adopt it
@@ -74,10 +100,23 @@ class BleDemand {
           this->wanted_ = true;
           this->idle_since_ = now;
           this->refused_ = false;
+          this->boot_try_ = false;
           return BleCmd::NONE;
         }
         if (this->wanted_) {
           if (largest_block < ENABLE_MIN_BLOCK) {
+            if (this->restart_ok_ && this->requested_ && !this->boot_try_) {
+              // PLAN_B4 Task 5b: a restart gives a fresh heap (~100 KB largest block);
+              // the caller sets the boot flag and restarts. wanted stays true.
+              this->restart_pending_ = true;
+              return BleCmd::RESTART;
+            }
+            // Loop protection (Task 5b): a boot enable (always mode, or the enable after
+            // a restart for memory) refused -> a fresh heap is not enough either, so no
+            // RESTART for the rest of this boot.
+            if (!this->requested_ || this->boot_try_)
+              this->restart_ok_ = false;
+            this->boot_try_ = false;
             // Do not start Bluedroid on a fragmented heap (it asserts when its host
             // init fails). Latched off: no retry loop; the next request() tries again.
             this->wanted_ = false;
@@ -85,6 +124,7 @@ class BleDemand {
             return BleCmd::REFUSE;
           }
           this->refused_ = false;
+          this->boot_try_ = false;
           this->state_ = BleState::STARTING;
           this->start_at_ = now;
           return BleCmd::ENABLE;
@@ -161,7 +201,13 @@ class BleDemand {
   // True after a refused ENABLE until the next request() or an adopted stack.
   bool refused() const { return this->refused_; }
   // The next tick() would ENABLE (or REFUSE): only then the caller reads the heap.
-  bool enable_due(bool active) const { return this->state_ == BleState::OFF && !active && this->wanted_; }
+  bool enable_due(bool active) const {
+    return this->state_ == BleState::OFF && !active && this->wanted_ && !this->restart_pending_;
+  }
+  // PLAN_B4 Task 5b: RESTART still possible in this boot (allow_restart and no loop protection).
+  bool restart_allowed() const { return this->restart_ok_; }
+  // PLAN_B4 Task 5b: RESTART was returned; every later tick() is NONE, request() is ignored.
+  bool restart_pending() const { return this->restart_pending_; }
   // True once after an auto-off was decided (for the log line); reading clears it.
   bool take_auto_off() {
     bool v = this->auto_off_;
@@ -198,6 +244,10 @@ class BleDemand {
   bool wanted_{true};
   bool auto_off_{false};
   bool refused_{false};
+  bool restart_ok_{false};       // Task 5b: allow_restart(); cleared by the loop protection
+  bool requested_{false};        // Task 5b: wanted_ comes from request(true)
+  bool boot_try_{false};         // Task 5b: first enable decision after boot_with_ble()
+  bool restart_pending_{false};  // Task 5b: RESTART returned
   uint32_t timeout_ms_{0};
   uint32_t idle_since_{0};
   uint32_t stop_start_{0};
