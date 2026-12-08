@@ -144,11 +144,13 @@ class BleDemand {
           if (this->stack_used_ || (this->boot_only_ && this->requested_ && !this->boot_try_) ||
               largest_block < ENABLE_MIN_BLOCK) {
             if (this->restart_ok_ && this->requested_ && !this->boot_try_) {
-              // PLAN_B4 Task 5b/5c: a restart gives a fresh heap (~100 KB largest block);
+              // PLAN_B4 Task 5b/5c/5d: a restart gives a fresh heap (~100 KB largest block);
               // the caller sets the boot flag and restarts. wanted stays true. Task 5c: a
               // re-enable after the stack ran in this boot always gets here: a Bluedroid
               // re-init on a used heap can crash in its own failure path
-              // (BTU_StartUp -> BTU_ShutDown), whatever the block size.
+              // (BTU_StartUp -> BTU_ShutDown), whatever the block size. Task 5d: with
+              // boot_only every runtime switch-on (request(true) outside a flagged boot)
+              // gets here too, whatever the block size.
               this->restart_pending_ = true;
               return BleCmd::RESTART;
             }
@@ -230,6 +232,8 @@ class BleDemand {
           // PLAN_B4 Task 5e: never DISABLE with a client (one that connected during the stop
           // grace -> RESTART_OFF after the grace), and never within DISCONNECT_SETTLE_MS of
           // the last seen client (the ACL may still be up: stay STOPPING, advertising is released).
+          // This applies to a manual stop and to the ble_timeout auto-off alike: an auto-off
+          // restarts only if a connection completes during its stop grace (rare).
           if (clients > 0 && now - this->stop_start_ >= STOP_GRACE_MS) {
             this->restart_pending_ = true;
             return BleCmd::RESTART_OFF;

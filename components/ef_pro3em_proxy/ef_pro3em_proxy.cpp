@@ -1118,9 +1118,11 @@ void EfPro3emProxy::ble_demand_tick_() {
                  "%u B, max block %u B). BLE stays off; restart the ESP, then switch BLE on",
                  (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block);
       } else if (block < BleDemand::ENABLE_MIN_BLOCK) {
+        // Task 5d: with boot_only, freeing memory does not help in this boot (the next switch-on is
+        // refused again); only a restart does.
         ESP_LOGW(TAG,
-                 "BLE on refused: largest free heap block %u B < %u B (heap free %u B). BLE stays off; free memory "
-                 "(stop the MQTT session, close WebSocket clients) or restart, then switch BLE on again",
+                 "BLE on refused: largest free heap block %u B < %u B (heap free %u B). BLE stays off; restart the "
+                 "ESP, then switch BLE on",
                  (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
                  (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
       } else {  // PLAN_B4 Task 5d
