@@ -32,6 +32,8 @@ struct ScriptSlot {
                              // each script:1 change even if Stop+Start run in one loop
   std::string name;     // "" -> null in Script.List
   std::string code;     // RAM only (not persisted)
+  bool code_set = false;  // a PutCode succeeded since boot/creation (RAM only): Start parses
+                          // `code` even when it is empty; false keeps a restored hb
   HeartbeatScript hb;   // persisted
 };
 static constexpr size_t SCRIPT_MAX_CODE = 4096;
@@ -52,9 +54,11 @@ ScriptResult script_create(ScriptSlot *s, const std::string &frame);
 // Script.PutCode {id, code, append}: {"len": N} (N = total stored characters, with
 // the space after ':' exactly as captured). -105 unknown id, -103 bad/missing code or too long.
 // With id 1 and no slot yet, the slot is created implicitly (name null, created=true;
-// conjecture: the cloud may skip Script.Create when it believes the script exists).
+// conjecture: the cloud may skip Script.Create when it believes the script exists),
+// but only if the call succeeds (a rejected PutCode never creates the slot).
 ScriptResult script_put_code(ScriptSlot *s, const std::string &frame);
-// Script.Start {id}: {"was_running":X}; parses the stored code (if any) into s->hb.
+// Script.Start {id}: {"was_running":X}; parses the stored code into s->hb if a PutCode
+// succeeded since boot (code_set; an empty code then clears hb), else keeps the restored hb.
 // Creates slot 1 implicitly like PutCode.
 ScriptResult script_start(ScriptSlot *s, const std::string &frame);
 // Script.Stop {id}: {"was_running":X}; -105 if the slot does not exist (no implicit creation).
@@ -76,7 +80,8 @@ ScriptPref script_to_pref(const ScriptSlot &s);
 bool script_from_pref(const ScriptPref &p, ScriptSlot *out);
 
 // WiFi.GetConfig-like object the heartbeat carries (capture 15:23:39.075).
-// sta_ssid "" -> null. ipv4mode is always "dhcp" and sta.is_open false (conjecture).
+// sta_ssid "" -> null. Both SSIDs go through sanitize_utf8() (arbitrary bytes).
+// ipv4mode is always "dhcp" and sta.is_open false (conjecture).
 std::string wifi_config_json(const std::string &ap_ssid, const std::string &sta_ssid);
 // The heartbeat payload the captured script publishes:
 // {"src":<id>,"dst":<id>/events,"method":"NotifyStatus","params":{"switch:0":null,

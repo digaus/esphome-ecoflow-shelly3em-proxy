@@ -164,6 +164,11 @@ int main() {
     CHECK(script_put_code(&s, R"({"method":"Script.PutCode","params":{"id":2,"code":"x"}})").code == -105);
     CHECK(script_put_code(&s, R"({"method":"Script.PutCode","params":{"id":1}})").code == -103);
     CHECK(!s.exists);  // invalid arguments do not create the slot
+    CHECK(script_put_code(&s, put_frame(std::string(SCRIPT_MAX_CODE + 1, 'x'))).code == -103);
+    CHECK(!s.exists);  // a too-long code does not create the slot either (review NB1)
+    CHECK_EQ(script_list(s).json, std::string(R"({"scripts":[]})"));
+    CHECK(script_put_code(&s, put_frame(std::string(SCRIPT_MAX_CODE + 1, 'x'), true)).code == -103);
+    CHECK(!s.exists);
     ScriptResult r = script_put_code(&s, put_frame(CODE_2000));
     CHECK(r.code == 0 && r.created);
     CHECK_EQ(r.json, std::string(R"({"len": 804})"));
@@ -176,6 +181,56 @@ int main() {
     r = script_start(&s2, F_ID1);
     CHECK(r.code == 0 && r.created && s2.exists && s2.running && !s2.hb.ok);  // no code: nothing to parse
     CHECK(s2.transitions == 1);
+  }
+
+  // --- code limits, append overflow, heap (review NB5c / NB4) ---
+  {
+    ScriptSlot s;
+    ScriptResult r = script_put_code(&s, put_frame(std::string(SCRIPT_MAX_CODE, 'x')));
+    CHECK(r.code == 0 && r.created);
+    CHECK_EQ(r.json, std::string(R"({"len": 4096})"));
+    CHECK(script_put_code(&s, put_frame("y", true)).code == -103);  // append overflow
+    CHECK(s.code == std::string(SCRIPT_MAX_CODE, 'x'));             // unchanged
+    CHECK(script_put_code(&s, put_frame(std::string(SCRIPT_MAX_CODE - 1, 'x'))).code == 0);
+    CHECK_EQ(script_put_code(&s, put_frame("y", true)).json, std::string(R"({"len": 4096})"));
+    // escaped code: the stored buffer does not keep the escaped size as capacity
+    CHECK_EQ(script_put_code(&s, put_frame(std::string(4000, '\n'))).json, std::string(R"({"len": 4000})"));
+    CHECK(s.code.capacity() < 4100);
+  }
+
+  // --- parser boundaries (review NB5c) ---
+  {
+    auto script = [](const std::string &ms, const std::string &topic) {
+      return "Timer.set(" + ms + ", true, function(){ MQTT.publish('" + topic + "', 'x'); });";
+    };
+    CHECK(!parse_heartbeat_script(script("999", "a")).ok);
+    CHECK(parse_heartbeat_script(script("1000", "a")).ok);
+    CHECK(parse_heartbeat_script(script("86400000", "a")).ok);
+    CHECK(!parse_heartbeat_script(script("86400001", "a")).ok);
+    CHECK(!parse_heartbeat_script(script("99999999999", "a")).ok);  // > 10 digits / > UINT32
+    HeartbeatScript h = parse_heartbeat_script(script("1000", std::string(127, 't')));
+    CHECK(h.ok && h.topic.size() == 127);
+    CHECK(!parse_heartbeat_script(script("1000", std::string(128, 't'))).ok);
+    CHECK(!parse_heartbeat_script(script("1000", "a/+/b")).ok);
+    CHECK(!parse_heartbeat_script(script("1000", "")).ok);
+  }
+
+  // --- Start after a pref restore keeps hb; an empty PutCode clears it (review NB2 / NB5a) ---
+  {
+    ScriptSlot src;
+    src.exists = true;
+    src.hb = parse_heartbeat_script(CODE_2000);
+    ScriptSlot s;
+    CHECK(script_from_pref(script_to_pref(src), &s));
+    CHECK(s.code.empty() && !s.code_set && s.hb.ok);
+    ScriptResult r = script_start(&s, F_ID1);
+    CHECK(r.code == 0 && !r.created);
+    CHECK(s.running && s.hb.ok && s.hb.interval_ms == 2000);  // restored hb survives Start without PutCode
+    CHECK(script_stop(&s, F_ID1).code == 0);
+    CHECK_EQ(script_put_code(&s, put_frame("")).json, std::string(R"({"len": 0})"));
+    CHECK(script_start(&s, F_ID1).code == 0);
+    CHECK(s.running && !s.hb.ok);  // explicitly empty script: no heartbeat
+    CHECK(s.hb.topic.empty());
   }
 
   // --- pref round trip (code and running are not persisted) ---
@@ -206,6 +261,13 @@ int main() {
     CHECK_EQ(got, std::string(R"({"src":"shelly3em63g3-8cbfea9a1b90","dst":"shelly3em63g3-8cbfea9a1b90/events","method":"NotifyStatus","params":{"switch:0":null,"deviceInfo":{"name":null,"id":"shelly3em63g3-8cbfea9a1b90","mac":"8CBFEA9A1B90","slot":1,"model":"S3EM-003CXCEU63","gen":3,"fw_id":"20261109-150709/2.2.0-g7968dca","ver":"2.2.0","app":"S3EMG3","auth_en":false,"auth_domain":null,"profile":"triphase","provision":"complete","enhanced_security":false},"wifiConfig":{"ap":{"ssid":"Shelly3EM63G3-8CBFEA9A1B90","is_open":true,"enable":false,"range_extender":{"enable":false}},"sta":{"ssid":"Unifi-Smart-Home","is_open":false,"enable":true,"ipv4mode":"dhcp","ip":null,"netmask":null,"gw":null,"nameserver":null},"sta1":{"ssid":null,"is_open":true,"enable":false,"ipv4mode":"dhcp","ip":null,"netmask":null,"gw":null,"nameserver":null},"roam":{"rssi_thr":-80,"interval":60}},"wifi":{"ssid":"Unifi-Smart-Home","is_open":false,"enable":true,"ipv4mode":"dhcp","ip":null,"netmask":null,"gw":null,"nameserver":null}}})"));
     CHECK(got.size() == 982);
     CHECK(wifi_config_json("A", "").find(R"("sta":{"ssid":null,)") != std::string::npos);
+    // non-ASCII SSIDs (review NB3 / NB5d): valid UTF-8 passes, Latin-1 bytes become U+FFFD
+    const std::string hb2 = heartbeat_payload_json("x", "{}", "AP\xE9", "Caf\xE9");
+    CHECK(hb2.find("\xE9") == std::string::npos);
+    CHECK(hb2.find("\"sta\":{\"ssid\":\"Caf\xEF\xBF\xBD\",") != std::string::npos);
+    CHECK(hb2.find("\"wifi\":{\"ssid\":\"Caf\xEF\xBF\xBD\",") != std::string::npos);
+    CHECK(hb2.find("\"ap\":{\"ssid\":\"AP\xEF\xBF\xBD\",") != std::string::npos);
+    CHECK(wifi_config_json("A", "Caf\xC3\xA9").find("\"sta\":{\"ssid\":\"Caf\xC3\xA9\",") != std::string::npos);
   }
 
   if (g_fail == 0)

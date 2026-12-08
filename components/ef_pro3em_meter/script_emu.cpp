@@ -3,6 +3,7 @@
 #include "../ef_pro3em_proxy/rpc_util.h"
 
 #include <cstring>
+#include <optional>
 
 namespace esphome::ef_pro3em_meter {
 
@@ -85,7 +86,7 @@ static bool slot_ok(const ScriptSlot &s, const std::string &frame, int *id) {
   *id = em_id_param(frame);
   return s.exists && *id == 1;
 }
-// Like slot_ok, but creates slot 1 (name null) if it does not exist yet (PutCode / Start;
+// Like slot_ok, but creates slot 1 (name null) if it does not exist yet (Start;
 // conjecture, PLAN_B4 D7/U8). *created tells the caller to persist the slot.
 static bool slot_ok_or_create(ScriptSlot *s, const std::string &frame, int *id, bool *created) {
   *id = em_id_param(frame);
@@ -108,6 +109,17 @@ ScriptResult script_list(const ScriptSlot &s) {
             ",\"running\":" + (s.running ? "true" : "false") + "}]}");
 }
 
+// Decodes a raw JSON string token in place (quotes stripped without a substr copy).
+// false if the token is not a string or has a malformed escape.
+static bool decode_string(std::string *raw, std::string *out) {
+  if (raw->size() < 2 || raw->front() != '"' || raw->back() != '"')
+    return false;
+  raw->pop_back();
+  raw->erase(0, 1);
+  bool okk = false;
+  *out = json_unescape(*raw, &okk);
+  return okk;
+}
 static bool param_string(const std::string &frame, const char *key, std::string *out, bool *present) {
   *present = false;
   auto params = extract_raw_value(frame, "params");
@@ -117,11 +129,7 @@ static bool param_string(const std::string &frame, const char *key, std::string 
   if (!v)
     return true;
   *present = true;
-  if (v->size() < 2 || v->front() != '"' || v->back() != '"')
-    return false;
-  bool okk = false;
-  *out = json_unescape(v->substr(1, v->size() - 2), &okk);
-  return okk;
+  return decode_string(&*v, out);
 }
 
 ScriptResult script_create(ScriptSlot *s, const std::string &frame) {
@@ -138,29 +146,43 @@ ScriptResult script_create(ScriptSlot *s, const std::string &frame) {
 }
 
 ScriptResult script_put_code(ScriptSlot *s, const std::string &frame) {
-  int id = em_id_param(frame);
+  const int id = em_id_param(frame);
   if (id != 1)
     return not_found(id);
-  std::string code;
-  bool present = false;
-  if (!param_string(frame, "code", &code, &present))
-    return err(-103, "Invalid argument 'code'");
-  if (!present)
-    return err(-103, "Missing required argument 'code'!");
-  bool created = false;
-  slot_ok_or_create(s, frame, &id, &created);  // only after the arguments are valid
+  // Heap: params is extracted once and released before the code is decoded, so at
+  // most frame + two frame-sized copies are alive at a time (review NB4).
   bool append = false;
-  if (auto params = extract_raw_value(frame, "params")) {
-    auto a = extract_raw_value(*params, "append");
-    append = a && *a == "true";
+  std::optional<std::string> raw;
+  {
+    auto params = extract_raw_value(frame, "params");
+    if (params) {
+      auto a = extract_raw_value(*params, "append");
+      append = a && *a == "true";
+      raw = extract_raw_value(*params, "code");
+    }
   }
-  const size_t total = (append ? s->code.size() : 0) + code.size();
-  if (total > SCRIPT_MAX_CODE)
+  if (!raw)
+    return err(-103, "Missing required argument 'code'!");
+  std::string code;
+  if (!decode_string(&*raw, &code))
+    return err(-103, "Invalid argument 'code'");
+  raw.reset();
+  const size_t have = (append && s->exists) ? s->code.size() : 0;
+  if (have + code.size() > SCRIPT_MAX_CODE)
     return err(-103, "Script code too long (max " + std::to_string(SCRIPT_MAX_CODE) + ")");
+  // Only now, with all arguments valid, may slot 1 be created (review NB1).
+  bool created = false;
+  if (!s->exists) {
+    *s = ScriptSlot{};
+    s->exists = true;
+    created = true;
+  }
   if (append)
     s->code += code;
   else
     s->code = std::move(code);
+  s->code.shrink_to_fit();  // json_unescape reserves the escaped size; keep only what is stored
+  s->code_set = true;
   ScriptResult r = ok("{\"len\": " + std::to_string(s->code.size()) + "}");
   r.created = created;
   return r;
@@ -172,7 +194,7 @@ ScriptResult script_start(ScriptSlot *s, const std::string &frame) {
   if (!slot_ok_or_create(s, frame, &id, &created))
     return not_found(id);
   const bool was = s->running;
-  if (!s->code.empty())
+  if (s->code_set)  // also an explicit empty PutCode: no heartbeat (review NB2)
     s->hb = parse_heartbeat_script(s->code);
   s->running = true;
   s->starts++;
@@ -228,14 +250,15 @@ bool script_from_pref(const ScriptPref &p, ScriptSlot *out) {
 }
 
 static std::string sta_json(const std::string &sta_ssid) {
-  const std::string ssid = sta_ssid.empty() ? "null" : "\"" + json_escape(sta_ssid) + "\"";
+  // SSIDs are arbitrary bytes: sanitise like wifi_status_json() (review NB3).
+  const std::string ssid = sta_ssid.empty() ? "null" : "\"" + json_escape(sanitize_utf8(sta_ssid)) + "\"";
   return "{\"ssid\":" + ssid +
          ",\"is_open\":false,\"enable\":true,\"ipv4mode\":\"dhcp\",\"ip\":null,\"netmask\":null,\"gw\":null,"
          "\"nameserver\":null}";
 }
 
 std::string wifi_config_json(const std::string &ap_ssid, const std::string &sta_ssid) {
-  return "{\"ap\":{\"ssid\":\"" + json_escape(ap_ssid) +
+  return "{\"ap\":{\"ssid\":\"" + json_escape(sanitize_utf8(ap_ssid)) +
          "\",\"is_open\":true,\"enable\":false,\"range_extender\":{\"enable\":false}},\"sta\":" + sta_json(sta_ssid) +
          ",\"sta1\":{\"ssid\":null,\"is_open\":true,\"enable\":false,\"ipv4mode\":\"dhcp\",\"ip\":null,"
          "\"netmask\":null,\"gw\":null,\"nameserver\":null},\"roam\":{\"rssi_thr\":-80,\"interval\":60}}";
