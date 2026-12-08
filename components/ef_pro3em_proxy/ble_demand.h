@@ -33,19 +33,16 @@ class BleDemand {
   // was cancelled (external ble.disable) -> adopt OFF. esp32_ble brings the
   // stack up synchronously in its next loop(), so 2 s is far above normal.
   static constexpr uint32_t START_GRACE_MS = 2000;
-  // PLAN_B4 Task 5a (Human decisions 2026-12-08): an ENABLE needs at least this
-  // largest free internal heap block. Bluedroid asserts on its own failure path
-  // when the host init runs out of heap (BTU_StartUp -> BTU_ShutDown ->
-  // l2c_free_p_lcb_pool; first gate run 2026-12-08: crash at a 26.6 KB largest block
-  // under TLS load). Measured (Task 5a Step 8, build/b4/t5a_calib.log): fresh boot
-  // 98-102 KB largest block (free ~127-130 KB); after one BLE on/off cycle the block
-  // stays at 36864 B on one boot and 57-59 KB on another while free heap recovers to
-  // ~125-129 KB; after a 4 KB heap-hog cycle 30720 B (124 KB free). Fragmentation is
-  // progressive, so no fixed value is both safe and allows repeated re-enables (48 KB
-  // refused every re-enable after one cycle). 32 KB (Human decision): C5 run 1 enabled
-  // at exactly 32768 B without a crash. A refused runtime switch-on restarts the
-  // device, which comes up with BLE on (Task 5b, BleCmd::RESTART).
-  static constexpr uint32_t ENABLE_MIN_BLOCK = 32 * 1024;
+  // PLAN_B4 Task 5a/5b/5c (Human decisions 2026-12-08): the first BLE enable of a boot
+  // needs at least this largest free internal heap block (Bluedroid crashes in its own
+  // failure path when its host init runs out of heap: BTU_StartUp -> BTU_ShutDown).
+  // Fresh boot: 98-106 KB largest block. A re-enable in the same boot never uses this
+  // value: it always restarts (Task 5c), because after one BLE on/off cycle neither the
+  // block nor the free heap predicts a safe re-init (device runs: block 34816 B ok,
+  // 32768 B esp_bluedroid_init -1, 43008 B with 73 KB free: panic in BTU_ShutDown).
+  // 40 KB: raised from 32 KB after the -1 run; the guard now covers only a first enable
+  // under load (MQTT TLS session, WebSocket clients). Checked by Task 5c Step 6 R7.
+  static constexpr uint32_t ENABLE_MIN_BLOCK = 40 * 1024;
 
   // on_demand: BLE is off after boot and turns itself off after timeout_ms
   // without a connected client (0 = never). always: BLE is wanted after boot,
@@ -101,13 +98,17 @@ class BleDemand {
           this->idle_since_ = now;
           this->refused_ = false;
           this->boot_try_ = false;
+          this->stack_used_ = true;
           return BleCmd::NONE;
         }
         if (this->wanted_) {
-          if (largest_block < ENABLE_MIN_BLOCK) {
+          if (this->stack_used_ || largest_block < ENABLE_MIN_BLOCK) {
             if (this->restart_ok_ && this->requested_ && !this->boot_try_) {
-              // PLAN_B4 Task 5b: a restart gives a fresh heap (~100 KB largest block);
-              // the caller sets the boot flag and restarts. wanted stays true.
+              // PLAN_B4 Task 5b/5c: a restart gives a fresh heap (~100 KB largest block);
+              // the caller sets the boot flag and restarts. wanted stays true. Task 5c: a
+              // re-enable after the stack ran in this boot always gets here: a Bluedroid
+              // re-init on a used heap can crash in its own failure path
+              // (BTU_StartUp -> BTU_ShutDown), whatever the block size.
               this->restart_pending_ = true;
               return BleCmd::RESTART;
             }
@@ -127,6 +128,7 @@ class BleDemand {
           this->boot_try_ = false;
           this->state_ = BleState::STARTING;
           this->start_at_ = now;
+          this->stack_used_ = true;
           return BleCmd::ENABLE;
         }
         return BleCmd::NONE;
@@ -190,6 +192,7 @@ class BleDemand {
           this->state_ = BleState::ON;
           this->wanted_ = true;
           this->idle_since_ = now;
+          this->stack_used_ = true;
         }
         return BleCmd::NONE;
     }
@@ -208,6 +211,8 @@ class BleDemand {
   bool restart_allowed() const { return this->restart_ok_; }
   // PLAN_B4 Task 5b: RESTART was returned; every later tick() is NONE, request() is ignored.
   bool restart_pending() const { return this->restart_pending_; }
+  // PLAN_B4 Task 5c: the BLE stack ran (or an ENABLE was issued) in this boot; a later enable restarts.
+  bool stack_used() const { return this->stack_used_; }
   // True once after an auto-off was decided (for the log line); reading clears it.
   bool take_auto_off() {
     bool v = this->auto_off_;
@@ -248,6 +253,7 @@ class BleDemand {
   bool requested_{false};        // Task 5b: wanted_ comes from request(true)
   bool boot_try_{false};         // Task 5b: first enable decision after boot_with_ble()
   bool restart_pending_{false};  // Task 5b: RESTART returned
+  bool stack_used_{false};       // Task 5c: the BLE stack ran (or was started) in this boot
   uint32_t timeout_ms_{0};
   uint32_t idle_since_{0};
   uint32_t stop_start_{0};

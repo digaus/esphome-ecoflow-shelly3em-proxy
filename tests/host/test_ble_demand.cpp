@@ -146,7 +146,8 @@ int main() {
     CHECK(d.tick(100 + BleDemand::STOP_GRACE_MS - 1, true, 1) == BleCmd::NONE);
     CHECK(d.tick(100 + BleDemand::STOP_GRACE_MS, true, 1) == BleCmd::DISABLE);
   }
-  // --- switch on again while stopping: full off/on cycle, no lost request ---
+  // --- switch on again while stopping: full off/on cycle, no lost request; the
+  //     re-enable after the stack ran is refused (Task 5c, no allow_restart) ---
   {
     BleDemand d;
     d.configure(true, MIN10);
@@ -158,10 +159,13 @@ int main() {
     d.request(true);
     CHECK(d.tick(20, true, 0) == BleCmd::DISABLE);
     CHECK(d.tick(30, false, 0) == BleCmd::NONE);  // OFF
-    CHECK(d.tick(40, false, 0) == BleCmd::ENABLE);
+    CHECK(d.tick(40, false, 0) == BleCmd::REFUSE);  // Task 5c: re-enable after a stack use -> REFUSE (no allow_restart)
+    CHECK(!d.wanted());  // Task 5c: re-enable after a stack use -> REFUSE (no allow_restart)
+    CHECK(d.refused());  // Task 5c: re-enable after a stack use -> REFUSE (no allow_restart)
   }
   // --- switch off while STARTING (stack not up yet): DISABLE cancels the
-  //     queued start, OFF next, and switching on again issues a fresh ENABLE ---
+  //     queued start, OFF next, and switching on again is refused (Task 5c: the
+  //     ENABLE counts as a stack use; no allow_restart) ---
   {
     BleDemand d;
     d.configure(true, MIN10);
@@ -176,11 +180,12 @@ int main() {
     CHECK(d.state() == BleState::OFF);
     CHECK(!d.wanted());
     d.request(true);
-    CHECK(d.tick(530, false, 0) == BleCmd::ENABLE);
-    CHECK(d.state() == BleState::STARTING);
+    CHECK(d.tick(530, false, 0) == BleCmd::REFUSE);  // Task 5c: re-enable after a stack use -> REFUSE (no allow_restart)
+    CHECK(d.state() == BleState::OFF);  // Task 5c: re-enable after a stack use -> REFUSE (no allow_restart)
   }
   // --- our enable cancelled by an external ble.disable (stack never comes
-  //     up): adopt OFF after START_GRACE_MS, no command, no retry ---
+  //     up): adopt OFF after START_GRACE_MS, no command, no retry; a new
+  //     switch-on is refused (Task 5c: the ENABLE counts as a stack use) ---
   {
     BleDemand d;
     d.configure(true, MIN10);
@@ -195,7 +200,7 @@ int main() {
     CHECK(d.tick(100 + 2 * BleDemand::START_GRACE_MS, false, 0) == BleCmd::NONE);  // not re-enabled
     CHECK(d.state() == BleState::OFF);
     d.request(true);
-    CHECK(d.tick(100 + 3 * BleDemand::START_GRACE_MS, false, 0) == BleCmd::ENABLE);  // a new switch-on works
+    CHECK(d.tick(100 + 3 * BleDemand::START_GRACE_MS, false, 0) == BleCmd::REFUSE);  // Task 5c: re-enable after a stack use -> REFUSE (no allow_restart)
   }
   // --- our disable cancelled by an external ble.enable (stack stays up):
   //     adopt ON after STOP_GRACE_MS, auto-off timer starts over ---
@@ -558,6 +563,129 @@ int main() {
     CHECK(d.wanted());
   }
 
+  // --- PLAN_B4 Task 5c: the stack runs at most once per boot; a re-enable restarts ---
+  {  // on_demand: on -> off -> on: the second switch-on restarts even with a large block
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    CHECK(!d.stack_used());
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    CHECK(d.stack_used());
+    d.tick(10, true, 0);  // ON
+    d.request(false);
+    CHECK(d.tick(20, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(30, true, 0) == BleCmd::DISABLE);
+    d.tick(40, false, 0);  // OFF
+    CHECK(d.state() == BleState::OFF);
+    d.request(true);
+    CHECK(d.tick(50, false, 0, 100000) == BleCmd::RESTART);
+    CHECK(d.restart_pending());
+    CHECK(d.wanted());
+    CHECK(d.tick(60, false, 0, 100000) == BleCmd::NONE);  // committed
+  }
+  {  // auto-off -> switch-on restarts
+    BleDemand d;
+    d.configure(true, 1000);
+    d.allow_restart(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);  // ON, idle_since = 10
+    CHECK(d.tick(1010, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.tick(1011, true, 0) == BleCmd::DISABLE);
+    d.tick(1012, false, 0);  // OFF
+    d.request(true);
+    CHECK(d.tick(1020, false, 0, 100000) == BleCmd::RESTART);
+  }
+  {  // default (allow_restart not called): a re-enable is refused, the switch follows
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.request(false);
+    d.tick(20, true, 0);
+    d.tick(30, true, 0);
+    d.tick(40, false, 0);
+    d.request(true);
+    CHECK(d.tick(50, false, 0, 100000) == BleCmd::REFUSE);
+    CHECK(!d.wanted());
+    CHECK(d.refused());
+  }
+  {  // an externally enabled stack (adopted) counts as used; the adoption itself stays unguarded
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    CHECK(d.tick(0, true, 0) == BleCmd::NONE);  // external ble.enable adopted
+    CHECK(d.state() == BleState::ON);
+    CHECK(d.stack_used());
+    d.request(false);
+    d.tick(10, true, 0);
+    d.tick(20, true, 0);
+    d.tick(30, false, 0);  // OFF
+    d.request(true);
+    CHECK(d.tick(40, false, 0, 100000) == BleCmd::RESTART);
+  }
+  {  // flagged boot: its first enable is a fresh-heap enable (block guard only); a later re-enable restarts again
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    CHECK(!d.stack_used());
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    d.tick(10, true, 0);
+    d.request(false);
+    d.tick(20, true, 0);
+    d.tick(30, true, 0);
+    d.tick(40, false, 0);
+    d.request(true);
+    CHECK(d.tick(50, false, 0, 100000) == BleCmd::RESTART);  // Task 5b answer (6): restarts allowed again after a good boot
+  }
+  {  // always: boot stack adopted -> used; switched off and on again -> RESTART
+    BleDemand d;
+    d.configure(false, 0);
+    d.allow_restart(true);
+    CHECK(d.tick(0, true, 0) == BleCmd::NONE);
+    CHECK(d.stack_used());
+    d.request(false);
+    d.tick(10, true, 0);
+    d.tick(20, true, 0);
+    d.tick(30, false, 0);
+    d.request(true);
+    CHECK(d.tick(40, false, 0, 100000) == BleCmd::RESTART);
+  }
+  {  // our enable cancelled by an external ble.disable (stack never came up): the attempt counts as used
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    d.tick(BleDemand::START_GRACE_MS, false, 0);  // adopt OFF
+    CHECK(d.state() == BleState::OFF);
+    d.request(true);
+    CHECK(d.tick(BleDemand::START_GRACE_MS + 10, false, 0, 100000) == BleCmd::RESTART);
+  }
+  {  // flagged boot refused (loop protection) -> later first enable works -> re-enable is REFUSE, not RESTART
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.allow_restart(true);
+    d.boot_with_ble();
+    CHECK(d.tick(0, false, 0, 1000) == BleCmd::REFUSE);  // loop protection: restart_ok_ cleared
+    CHECK(!d.restart_allowed());
+    CHECK(!d.stack_used());
+    d.request(true);
+    CHECK(d.tick(10, false, 0, 100000) == BleCmd::ENABLE);  // first enable of this boot, enough block
+    d.tick(20, true, 0);
+    d.request(false);
+    d.tick(30, true, 0);
+    d.tick(40, true, 0);
+    d.tick(50, false, 0);  // OFF
+    d.request(true);
+    CHECK(d.tick(60, false, 0, 100000) == BleCmd::REFUSE);
+    CHECK(!d.restart_pending());
+    CHECK(d.stack_used());
+    CHECK(d.refused());
+  }
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

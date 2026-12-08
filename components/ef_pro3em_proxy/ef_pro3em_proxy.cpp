@@ -1095,11 +1095,18 @@ void EfPro3emProxy::ble_demand_tick_() {
       ble->enable();
       break;
     case BleCmd::REFUSE:
-      ESP_LOGW(TAG,
-               "BLE on refused: largest free heap block %u B < %u B (heap free %u B). BLE stays off; free memory "
-               "(stop the MQTT session, close WebSocket clients) or restart, then switch BLE on again",
-               (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
-               (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      if (this->ble_demand_.stack_used()) {  // PLAN_B4 Task 5c
+        ESP_LOGW(TAG,
+                 "BLE on refused: the BLE stack already ran in this boot and no restart is allowed now (heap free "
+                 "%u B, max block %u B). BLE stays off; restart the ESP, then switch BLE on",
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block);
+      } else {
+        ESP_LOGW(TAG,
+                 "BLE on refused: largest free heap block %u B < %u B (heap free %u B). BLE stays off; free memory "
+                 "(stop the MQTT session, close WebSocket clients) or restart, then switch BLE on again",
+                 (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      }
       if (this->ble_restart_boot_ && this->boot_ble_result_ == 0) {  // PLAN_B4 Task 5b: boot report
         this->boot_ble_result_ = 2;
         this->boot_ble_at_ms_ = now;
@@ -1112,12 +1119,20 @@ void EfPro3emProxy::ble_demand_tick_() {
       ble->disable();
       break;
     case BleCmd::RESTART:
-      ESP_LOGW(TAG,
-               "BLE on: largest free heap block %u B < %u B (heap free %u B, min free %u B). Restarting in %u ms; "
-               "BLE comes on after the restart",
-               (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
-               (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-               (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned) BLE_RESTART_DELAY_MS);
+      if (this->ble_demand_.stack_used()) {  // PLAN_B4 Task 5c
+        ESP_LOGW(TAG,
+                 "BLE on: the BLE stack already ran in this boot (heap free %u B, max block %u B, min free %u B); a "
+                 "restart gives it a fresh heap. Restarting in %u ms; BLE comes on after the restart",
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned) block,
+                 (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned) BLE_RESTART_DELAY_MS);
+      } else {
+        ESP_LOGW(TAG,
+                 "BLE on: largest free heap block %u B < %u B (heap free %u B, min free %u B). Restarting in %u ms; "
+                 "BLE comes on after the restart",
+                 (unsigned) block, (unsigned) BleDemand::ENABLE_MIN_BLOCK,
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned) BLE_RESTART_DELAY_MS);
+      }
       set_ble_restart_flag(true);
       // As for REFUSE: cancel an external ble.enable queued in the same loop pass.
       ble->disable();
