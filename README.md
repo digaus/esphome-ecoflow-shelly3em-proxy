@@ -147,23 +147,26 @@ shows `BLE off` while the stack is off. Only one `ef_pro3em_proxy` switch is
 allowed (config validation). The switch restores no state: `restore_mode`
 other than `DISABLED`, `restore_state` and `initial_state` are rejected; for BLE
 on from boot use `ble_mode: always`. If the BLE stack fails to start, the switch
-shows off. Switching BLE on needs a large enough free memory block for the
-Bluetooth stack (it would crash otherwise). If the ESP's memory is too
-fragmented for it, which happens after BLE was switched on and off a few times
-or while the cloud MQTT session and WebSocket clients use memory, switching BLE
-on **restarts the ESP**: the log shows a warning with the memory numbers, the
-switch shows on, and about 1 s later the ESP restarts and comes up with BLE on
-(with the normal `ble_timeout`). The restart interrupts everything for a few
-seconds: meter data (HTTP, WebSocket, BLE RPC), the cloud MQTT session (it
-reconnects by itself) and the Home Assistant connection. If even the fresh start
-does not have enough memory, BLE stays off, the Status text shows
-`BLE refused (low memory)`, and the ESP does not restart again by itself; a
-later switch-on in that boot is refused without a restart while the memory is
-still too fragmented. With `ble_mode: always` the start at boot is not checked
-(plenty of memory is free right after boot); a later switch-on behaves as
-described. Do not combine the switch with your own `ble.enable` /
-`ble.disable` automations (the proxy follows them, but its timer then starts
-over).
+shows off. The Bluetooth stack can be started safely only once per boot:
+starting it again after it was switched off can crash the ESP, because memory is
+fragmented by then. So the first switch-on after a boot starts BLE directly (if
+a large enough free memory block is available), and **every later switch-on in
+the same boot restarts the ESP**: the log shows a warning, the switch shows on,
+and about 1 s later the ESP restarts and comes up with BLE on (with the normal
+`ble_timeout`). The same restart happens on the first switch-on if the memory is
+already too fragmented, e.g. while the cloud MQTT session and WebSocket clients
+use memory. The restart interrupts everything for a few seconds: meter data
+(HTTP, WebSocket, BLE RPC), the cloud MQTT session (it reconnects by itself) and
+the Home Assistant connection. If even the fresh start does not have enough
+memory, BLE stays off, the Status text shows `BLE refused (low memory)`, and the
+ESP does not restart again by itself; a later switch-on in that boot starts BLE
+only if enough memory has become free, and once BLE has run in that boot, a
+further switch-on is refused without a restart. With `ble_mode: always` the
+start at boot is not checked (plenty of memory is free right after boot);
+switching BLE off and on again later restarts the ESP as described. Do not
+combine the switch with your own `ble.enable` / `ble.disable` automations: the
+proxy follows them, but its timer then starts over, and a `ble.enable` after BLE
+has already run in this boot bypasses the restart and can crash the ESP.
 
 The example configs set `wifi: power_save_mode: none`: with ESPHome's light
 modem sleep the ping rose from ~19 ms to ~200 ms in a measurement (BLE off).
