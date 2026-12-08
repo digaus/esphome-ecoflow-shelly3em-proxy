@@ -159,10 +159,16 @@ fresh start does not have enough memory, BLE stays off, the Status text shows
 `BLE refused (low memory)`, and the ESP does not restart again by itself; a
 later switch-on in that boot is refused too, until the ESP is restarted. With
 `ble_mode: always` BLE starts at boot without a restart; switching it off and on
-again later restarts the ESP as described. Do not combine the switch with your
-own `ble.enable` / `ble.disable` automations: the proxy follows them, but its
-timer then starts over, and a `ble.enable` at runtime bypasses the restart and
-can crash the ESP.
+again later restarts the ESP as described. Switching BLE off while a phone or
+other BLE device is still connected also restarts the ESP (switching the
+Bluetooth stack off with a connection open hangs it); after that restart BLE is
+off, also with `ble_mode: always` for that one boot. Disconnect in the app first
+to avoid the restart (the ESP then waits up to 5 s after the last disconnect
+before it switches the stack off); the automatic switch-off after `ble_timeout`
+only happens without a connection and never restarts. Do not combine the switch
+with your own `ble.enable` / `ble.disable` automations: the proxy follows them,
+but its timer then starts over, and a `ble.enable` at runtime bypasses the
+restart and can crash the ESP.
 
 The example configs set `wifi: power_save_mode: none`: with ESPHome's light
 modem sleep the ping rose from ~19 ms to ~200 ms in a measurement (BLE off).
