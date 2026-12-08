@@ -346,6 +346,42 @@ int main() {
     CHECK(!d.wanted());
   }
 
+  // --- PLAN_B4 Task 5b: em data quiet while the BLE stack is in use (on_demand only) ---
+  {
+    CHECK(!ble_quiets_em(true, BleState::OFF, false, false));
+    CHECK(ble_quiets_em(true, BleState::OFF, false, true));  // switch-on waiting for its enabling tick
+    CHECK(ble_quiets_em(true, BleState::STARTING, false, true));
+    CHECK(ble_quiets_em(true, BleState::ON, true, true));
+    CHECK(ble_quiets_em(true, BleState::STOPPING, true, false));
+    CHECK(ble_quiets_em(true, BleState::DISABLING, false, false));
+    CHECK(ble_quiets_em(true, BleState::OFF, true, false));  // external ble.enable, not adopted yet
+    CHECK(!ble_quiets_em(false, BleState::ON, true, true));  // always: em data keeps flowing
+    CHECK(!ble_quiets_em(false, BleState::OFF, false, true));
+    // follows the switch: quiet from the switch request to the end of the stop
+    BleDemand d;
+    d.configure(true, MIN10);
+    CHECK(!ble_quiets_em(true, d.state(), false, d.wanted()));
+    d.request(true);
+    CHECK(ble_quiets_em(true, d.state(), false, d.wanted()));  // still OFF: the loop pass before the tick
+    d.tick(0, false, 0, 100000);
+    CHECK(ble_quiets_em(true, d.state(), false, d.wanted()));  // STARTING
+    d.tick(10, true, 0);
+    CHECK(ble_quiets_em(true, d.state(), true, d.wanted()));  // ON
+    d.request(false);
+    d.tick(20, true, 0);
+    d.tick(30, true, 0);
+    CHECK(ble_quiets_em(true, d.state(), false, d.wanted()));  // DISABLING
+    d.tick(40, false, 0);
+    CHECK(!ble_quiets_em(true, d.state(), false, d.wanted()));  // OFF: em data resumes
+    // a refused switch-on (Task 5a REFUSE) ends the quiet at once
+    BleDemand r;
+    r.configure(true, MIN10);
+    r.request(true);
+    CHECK(ble_quiets_em(true, r.state(), false, r.wanted()));
+    CHECK(r.tick(0, false, 0, BleDemand::ENABLE_MIN_BLOCK - 1) == BleCmd::REFUSE);
+    CHECK(!ble_quiets_em(true, r.state(), false, r.wanted()));
+  }
+
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

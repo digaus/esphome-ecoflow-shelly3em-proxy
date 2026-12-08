@@ -59,6 +59,7 @@
 
 #include "rpc_types.h"
 #include "ble_demand.h"
+#include "heap_guard.h"
 #include "shelly_rpc_server.h"  // empty unless USE_EF_LAN_RPC (lan_mode: proxy)
 #ifdef USE_EF_RPC_BACKEND
 #include "rpc_backend.h"
@@ -123,6 +124,14 @@ class EfPro3emProxy : public Component {
   uint32_t ble_off_in_s() const;
   // True while a BLE switch-on stays refused for low heap (PLAN_B4 Task 5a).
   bool ble_refused() const { return this->ble_demand_.refused(); }
+  // PLAN_B4 Task 5b: true while the virtual meter sends no periodic em data (BLE stack
+  // in use in ble_mode on_demand, ble_quiets_em()). Main loop only. Non-const:
+  // esp32_ble's is_active() is not const (esp32_ble/ble.h:107).
+  bool em_quiet() {
+    const bool active = esp32_ble::global_ble != nullptr && esp32_ble::global_ble->is_active();
+    return ble_quiets_em(this->ble_mode_ == BleMode::ON_DEMAND, this->ble_demand_.state(), active,
+                         this->ble_demand_.wanted());
+  }
   // heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL); also used by test lambdas.
   static uint32_t largest_internal_block();
   // esp32_ble GATTS events (dispatched on the main loop by esp32_ble): logs the
@@ -318,6 +327,7 @@ class EfPro3emProxy : public Component {
   uint32_t notify_backoff_start_{0};   // when it started (wrap-safe elapsed compare)
 #ifdef USE_EF_RPC_BACKEND
   void virtual_notify_tick_();  // NotifyStatus from the backend's own Shelly.GetStatus
+  HeapGuard notify_heap_guard_;  // PLAN_B4 Task 5b: skips the virtual NotifyStatus on a low heap
 #endif
 #endif
 
@@ -350,6 +360,7 @@ class EfPro3emProxy : public Component {
   std::string saved_target_;
 #ifdef USE_EF_RPC_BACKEND
   RpcBackend *backend_{nullptr};
+  bool em_quiet_logged_{false};  // PLAN_B4 Task 5b: last logged em_quiet() state
 #endif
 };
 

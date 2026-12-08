@@ -258,4 +258,14 @@ std::string notify_event_frame(const std::string &src, const std::string &dst, c
 
 bool em_notify_due(uint32_t ms_since_last, uint32_t interval_ms) { return ms_since_last >= interval_ms; }
 
+EmAction em_action(bool notify, bool valid, bool quiet, bool full_pending, uint32_t since_ms, uint32_t interval_ms) {
+  if (!notify || quiet)
+    return EmAction::NONE;
+  if (full_pending)
+    return EmAction::FULL_STATUS;
+  if (!valid)
+    return EmAction::NONE;
+  return em_notify_due(since_ms, interval_ms) ? EmAction::EM : EmAction::NONE;
+}
+
 }  // namespace esphome::ef_pro3em_meter

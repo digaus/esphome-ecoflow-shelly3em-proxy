@@ -205,4 +205,15 @@ class BleDemand {
   uint32_t disable_at_{0};  // tick of our last DISABLE
 };
 
+// PLAN_B4 Task 5b (Human decisions 2026-12-08): onboarding needs only BLE + MQTT, so
+// the virtual meter sends no periodic em data while the BLE stack is in use. Only in
+// ble_mode on_demand: with `always` BLE never goes off and em data would never flow.
+// state: BleDemand::state(); active: esp32_ble is_active() (also covers a stack that
+// an external ble.enable brought up before the next tick adopts it); wanted:
+// BleDemand::wanted() (a switch-on still waiting for its enabling tick, or a pending
+// restart for memory, is already quiet; a refused switch-on clears it).
+inline bool ble_quiets_em(bool on_demand, BleState state, bool active, bool wanted) {
+  return on_demand && (state != BleState::OFF || active || wanted);
+}
+
 }  // namespace esphome::ef_pro3em_proxy

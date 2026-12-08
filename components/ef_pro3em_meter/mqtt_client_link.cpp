@@ -308,17 +308,17 @@ void MqttClientLink::on_connected_(uint32_t now) {
   if (this->sub_pending_)
     this->post_subscribe_();  // retried from loop() while the tx queue is full
   this->publish_(this->topics_.online, "true", 1, true);
-  if (this->notify_enabled_()) {
-    const std::string ts = format_ts(this->unix_ms_());
-    const std::string &src = this->meter_->device_id();
+  // NotifyFullStatus (the full Shelly.GetStatus, ~1.7 KB) goes through em_tick_(): sent
+  // now (capture order: before NotifyStatus mqtt), or held back while BLE is in use and
+  // sent once BLE is off (PLAN_B4 Task 5b); skipped on a low heap. NotifyStatus mqtt is
+  // small and not em data: always sent (conjecture: onboarding may wait for it).
+  this->full_status_pending_ = true;
+  this->em_tick_(now);
+  if (this->notify_enabled_())
     this->publish_(this->topics_.events,
-                   notify_full_status_frame(src, this->topics_.events_dst, ts, this->meter_->shelly_status_result()), 1,
-                   false);
-    this->publish_(this->topics_.events,
-                   notify_status_frame(src, this->topics_.events_dst, ts, "mqtt", "{\"connected\":true}"), 1, false);
-  }
-  // NotifyFullStatus carries em:0: the next em:0 NotifyStatus follows one interval later.
-  this->last_em_pub_ms_ = now;
+                   notify_status_frame(this->meter_->device_id(), this->topics_.events_dst,
+                                       format_ts(this->unix_ms_()), "mqtt", "{\"connected\":true}"),
+                   1, false);
 }
 
 void MqttClientLink::on_disconnected_(uint32_t now) {
@@ -333,6 +333,7 @@ void MqttClientLink::on_disconnected_(uint32_t now) {
   }
   this->up_ = false;
   this->sub_pending_ = false;
+  this->full_status_pending_ = false;
   // D5 (Human decision 2026-12-08): only a session that stayed up >= MIN_STABLE_SESSION_MS
   // resets the ladder; a shorter one (throttling, takeover) keeps climbing it.
   this->failures_ = failures_after_disconnect(this->failures_, was_up, now - this->connected_at_);
@@ -384,12 +385,33 @@ bool MqttClientLink::em_valid_() const {
 void MqttClientLink::em_tick_(uint32_t now) {
   // Every em_notify_interval_ms_ (default 1 s), also with unchanged values; no value
   // threshold. current_em() applies the stale policy, so a stale timeout or
-  // mark_stale() shows up in the next em:0 without a sample.
-  if (!this->notify_enabled_() || !this->em_valid_())
-    return;
-  if (em_notify_due(now - this->last_em_pub_ms_, this->em_notify_interval_ms_))
-    this->publish_em_(now, this->meter_->current_em());
+  // mark_stale() shows up in the next em:0 without a sample. PLAN_B4 Task 5b: nothing
+  // while BLE is in use (em_action), and no frame on a heap that cannot hold it.
+  const EmAction a = em_action(this->notify_enabled_(), this->em_valid_(), this->em_quiet_(),
+                               this->full_status_pending_, now - this->last_em_pub_ms_, this->em_notify_interval_ms_);
+  if (a == EmAction::FULL_STATUS) {
+    this->full_status_pending_ = false;  // once per session; a skipped one is not retried (em:0 follows)
+    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block()))
+      this->publish_(this->topics_.events,
+                     notify_full_status_frame(this->meter_->device_id(), this->topics_.events_dst,
+                                              format_ts(this->unix_ms_()), this->meter_->shelly_status_result()),
+                     1, false);
+    this->last_em_pub_ms_ = now;  // NotifyFullStatus carries em:0: the next em:0 follows one interval later
+  } else if (a == EmAction::EM) {
+    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block())) {
+      this->publish_em_(now, this->meter_->current_em());
+    } else {
+      this->last_em_pub_ms_ = now;  // next attempt one interval later
+    }
+  }
+  uint32_t n = 0, block = 0;
+  if (this->heap_guard_.take_warn(now, &n, &block))
+    ESP_LOGW(TAG, "MQTT: %u notification(s) skipped for low memory (largest free block %u B < %u B; %u since boot)",
+             (unsigned) n, (unsigned) block, (unsigned) ef_pro3em_proxy::HeapGuard::NOTIFY_MIN_BLOCK,
+             (unsigned) this->heap_guard_.total());
 }
+
+bool MqttClientLink::em_quiet_() { return this->proxy_ != nullptr && this->proxy_->em_quiet(); }
 
 void MqttClientLink::publish_em_(uint32_t now, const EmOut &e) {
   this->publish_(this->topics_.events,

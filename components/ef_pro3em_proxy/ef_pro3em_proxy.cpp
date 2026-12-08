@@ -395,7 +395,21 @@ void EfPro3emProxy::virtual_notify_tick_() {
   }
   if (!subscribed)
     return;
+  // PLAN_B4 Task 5b: no periodic em data while BLE is in use (onboarding needs only
+  // BLE + MQTT, Human decision 2026-12-08); resumes when BLE is off.
+  if (this->em_quiet())
+    return;
   this->last_notify_ = now;
+  // PLAN_B4 Task 5b: the ~2 KB Shelly.GetStatus frame aborted the device on a full heap
+  // (gate run 2026-12-08 11:13: rpc_shelly_status_ -> result_envelope -> operator new).
+  if (!this->notify_heap_guard_.allow(largest_internal_block())) {
+    uint32_t n = 0, block = 0;
+    if (this->notify_heap_guard_.take_warn(now, &n, &block))
+      ESP_LOGW(TAG, "Virtual NotifyStatus: %u skipped for low memory (largest free block %u B < %u B; %u since boot)",
+               (unsigned) n, (unsigned) block, (unsigned) HeapGuard::NOTIFY_MIN_BLOCK,
+               (unsigned) this->notify_heap_guard_.total());
+    return;
+  }
   const std::string req = "{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"Shelly.GetStatus\"}";
   const std::string method = "Shelly.GetStatus";
   const std::string method_lc = "shelly.getstatus";
@@ -506,6 +520,18 @@ void EfPro3emProxy::loop() {
 
   // BLE on demand: switch / auto-off -> esp32_ble enable()/disable() (both ble_modes).
   this->ble_demand_tick_();
+#ifdef USE_EF_RPC_BACKEND
+  // PLAN_B4 Task 5b: one log line per change of the em-data pause (virtual meter only).
+  if (this->backend_ != nullptr) {
+    const bool q = this->em_quiet();
+    if (q != this->em_quiet_logged_) {
+      this->em_quiet_logged_ = q;
+      ESP_LOGI(TAG, "%s",
+               q ? "Virtual meter: em data paused while BLE is in use (onboarding needs only BLE + MQTT)"
+                 : "Virtual meter: BLE off, em data resumed");
+    }
+  }
+#endif
 
   // Forward mode: mDNS discovery and target selection run with BLE on or off, so
   // the LAN RPC proxy has a target and the identity is ready when BLE comes on.

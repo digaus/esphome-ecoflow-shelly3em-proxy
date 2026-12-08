@@ -114,6 +114,7 @@ class MqttClientLink : public Component, public MqttLink {
   void em_tick_(uint32_t now);                                             // Task 4 (D1)
   bool em_valid_() const;                                                  // Task 4 (D1)
   void publish_em_(uint32_t now, const EmOut &e);                          // Task 4 (D1)
+  bool em_quiet_();  // Task 5b: proxy_->em_quiet() (false without a proxy)
   const std::string &device_info_();                                       // Task 8
   bool wifi_up_() const;
   std::string sta_ssid_() const;
@@ -145,6 +146,8 @@ class MqttClientLink : public Component, public MqttLink {
   // notifications (em:0: Task 4, the rest: Task 8)
   uint32_t em_notify_interval_ms_{EM_NOTIFY_INTERVAL_DEFAULT_MS};
   uint32_t last_em_pub_ms_{0};  // last em:0 (NotifyStatus, or NotifyFullStatus at connect)
+  bool full_status_pending_{false};       // Task 5b: this session's NotifyFullStatus not sent yet
+  ef_pro3em_proxy::HeapGuard heap_guard_;  // Task 5b: periodic MQTT notifications (em:0, full status, Task 8)
   int64_t minute_{-1};        // start (unix s) of the aggregation minute; -1 = clock not synced yet
   uint32_t window_t0_ms_{0};  // unsynced fallback: 60 s windows by millis()
   MinuteAggregator agg_;

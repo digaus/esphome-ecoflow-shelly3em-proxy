@@ -301,6 +301,26 @@ int main() {
     CHECK(!em_notify_due(static_cast<uint32_t>(0x00000100u - last), 1000));  // 768 ms later
   }
 
+  // --- PLAN_B4 Task 5b: em_action (BLE quiet, held-back NotifyFullStatus, cadence) ---
+  {
+    // no session / rpc_ntf off: nothing, whatever else holds
+    CHECK(em_action(false, true, false, true, 5000, 1000) == EmAction::NONE);
+    // BLE in use: nothing, also no pending NotifyFullStatus and no due em:0
+    CHECK(em_action(true, true, true, true, 5000, 1000) == EmAction::NONE);
+    CHECK(em_action(true, true, true, false, 5000, 1000) == EmAction::NONE);
+    // pending NotifyFullStatus first, also before the first sample (as at connect)
+    CHECK(em_action(true, false, false, true, 0, 1000) == EmAction::FULL_STATUS);
+    CHECK(em_action(true, true, false, true, 5000, 1000) == EmAction::FULL_STATUS);
+    // em:0 only with a sample and when due (boundary as em_notify_due)
+    CHECK(em_action(true, false, false, false, 5000, 1000) == EmAction::NONE);
+    CHECK(em_action(true, true, false, false, 999, 1000) == EmAction::NONE);
+    CHECK(em_action(true, true, false, false, 1000, 1000) == EmAction::EM);
+    // BLE goes off: the held-back NotifyFullStatus goes out, the em:0 stream follows
+    CHECK(em_action(true, true, true, true, 60000, 1000) == EmAction::NONE);
+    CHECK(em_action(true, true, false, true, 60000, 1000) == EmAction::FULL_STATUS);
+    CHECK(em_action(true, true, false, false, 1000, 1000) == EmAction::EM);
+  }
+
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

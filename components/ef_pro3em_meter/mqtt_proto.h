@@ -112,6 +112,16 @@ static constexpr uint32_t EM_NOTIFY_INTERVAL_DEFAULT_MS = 1000;
 // True once ms_since_last (an unsigned millis() difference, wrap-safe) reached interval_ms.
 bool em_notify_due(uint32_t ms_since_last, uint32_t interval_ms);
 
+// PLAN_B4 Task 5b: what the periodic em path of the link publishes in this loop.
+enum class EmAction : uint8_t { NONE, FULL_STATUS, EM };
+// notify: session up with rpc_ntf (notify_enabled_()); valid: the source delivered its
+// first sample (em_valid_()); quiet: BLE in use in ble_mode on_demand
+// (EfPro3emProxy::em_quiet()); full_pending: this session's NotifyFullStatus was not
+// sent yet (held back while quiet); since_ms / interval_ms: as em_notify_due().
+// Quiet or no session -> NONE; else a pending NotifyFullStatus first (also before the
+// first sample, as at connect); else em:0 when due and valid.
+EmAction em_action(bool notify, bool valid, bool quiet, bool full_pending, uint32_t since_ms, uint32_t interval_ms);
+
 // Largest inbound MQTT message the link reassembles (ChunkAssembler limit; a cap
 // only: the buffer grows to the actual message size, so a typical ~1 KB frame costs
 // ~1 KB of heap while it is being reassembled). Sized as 2 * SCRIPT_MAX_CODE (4096,
