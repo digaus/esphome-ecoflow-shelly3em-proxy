@@ -32,15 +32,19 @@ class BleDemand {
   // was cancelled (external ble.disable) -> adopt OFF. esp32_ble brings the
   // stack up synchronously in its next loop(), so 2 s is far above normal.
   static constexpr uint32_t START_GRACE_MS = 2000;
-  // PLAN_B4 Task 5a (Human decision 2026-12-08): an ENABLE needs at least this
+  // PLAN_B4 Task 5a (Human decisions 2026-12-08): an ENABLE needs at least this
   // largest free internal heap block. Bluedroid asserts on its own failure path
   // when the host init runs out of heap (BTU_StartUp -> BTU_ShutDown ->
-  // l2c_free_p_lcb_pool, gate log 2026-12-08: failed at a 26.6 KB largest block);
-  // enables after boot (~100 KB) worked. ~47 KB (free heap 76408 -> 29248 B) is an
-  // upper bound measured together with an MQTT session that was just starting
-  // (conjecture: the bring-up alone needs less). Initial value; calibrated on the
-  // device and checked at the threshold on a fragmented heap (Task 5a Step 8, C5).
-  static constexpr uint32_t ENABLE_MIN_BLOCK = 48 * 1024;
+  // l2c_free_p_lcb_pool; first gate run 2026-12-08: crash at a 26.6 KB largest block
+  // under TLS load). Measured (Task 5a Step 8, build/b4/t5a_calib.log): fresh boot
+  // 98-102 KB largest block (free ~127-130 KB); after one BLE on/off cycle the block
+  // stays at 36864 B on one boot and 57-59 KB on another while free heap recovers to
+  // ~125-129 KB; after a 4 KB heap-hog cycle 30720 B (124 KB free). Fragmentation is
+  // progressive, so no fixed value is both safe and allows repeated re-enables (48 KB
+  // refused every re-enable after one cycle). 32 KB (Human decision): C5 run 1 enabled
+  // at exactly 32768 B without a crash. A refused runtime switch-on restarts the
+  // device, which comes up with BLE on (Task 5b, BleCmd::RESTART).
+  static constexpr uint32_t ENABLE_MIN_BLOCK = 32 * 1024;
 
   // on_demand: BLE is off after boot and turns itself off after timeout_ms
   // without a connected client (0 = never). always: BLE is wanted after boot,
