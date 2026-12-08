@@ -276,6 +276,12 @@ async def to_code(config):
         request_tls()
         # Drop instead of queueing QoS 1 publishes while disconnected (D4).
         add_idf_sdkconfig_option("CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED", True)
+        # PLAN_B4 Task 5a (A), Human decision 2026-12-08: allocate the TLS record
+        # buffers per record instead of 16 KB IN + 4 KB OUT for the whole session,
+        # and free the CA / key material after the handshake (the link passes the CA
+        # per connection; esp-tls creates a new context per connect).
+        add_idf_sdkconfig_option("CONFIG_MBEDTLS_DYNAMIC_BUFFER", True)
+        add_idf_sdkconfig_option("CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA", True)
         if mc[CONF_ALLOW_INSECURE_TLS]:
             allow_insecure_tls()
         link = cg.new_Pvariable(mc[CONF_ID])
