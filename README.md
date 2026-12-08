@@ -286,7 +286,7 @@ it). All power is then reported on phase a, phases b and c show 0 W.
 - **Publishing:** a power change is published 100 ms after it arrives (so the
   three phases of one Home Assistant update land in one sample). Unchanged
   values are re-published every `update_interval` (default `1s`, 200 ms–10 s,
-  must be shorter than `stale_timeout`).
+  at most half of `stale_timeout`).
 - **Unavailable values:** an `unavailable` / `unknown` power entity is
   tolerated for `stale_timeout`, then the meter is stale (`on_stale`). An
   unavailable energy entity keeps the last energy counters.
@@ -297,14 +297,17 @@ it). All power is then reported on phase a, phases b and c show 0 W.
     and the meter turns stale. That takes up to about 2 × `stale_timeout`
     (30 s by default). Give local power sensors an `update_interval` well
     below `stale_timeout`, and avoid filters that drop unchanged values
-    (`delta`, `throttle`, …) on them.
+    (`delta`, `throttle`, …) on them. A power sensor whose own
+    `update_interval` is not shorter than `stale_timeout` is rejected at
+    validation; most polling platforms default to `60s` when it is not set.
+    Sub-sensors of a hub (no `update_interval` of their own) are not checked.
   - `homeassistant` sensors are exempt from this age check, because Home
     Assistant sends a value only when it changes. Reference them directly:
     a `copy` or template sensor around a `homeassistant` sensor counts as a
     local sensor and turns stale when the Home Assistant value stays constant
     for `stale_timeout`.
-- **Home Assistant disconnects** (only when at least one `homeassistant`
-  sensor is used): the meter is stale as soon as ESPHome notices the
+- **Home Assistant disconnects** (only when a `power` / `total_power`
+  sensor is `homeassistant`): the meter is stale as soon as ESPHome notices the
   disconnect. That is at once when Home Assistant closes the connection
   (restart, device disabled). On a silent loss (Home Assistant host loses
   power or network) ESPHome notices it only through its API keepalive, after
@@ -312,6 +315,10 @@ it). All power is then reported on phase a, phases b and c show 0 W.
   valid; `stale_timeout` does not shorten this. After a reconnect, the meter
   stays stale until Home Assistant has sent a fresh value for every power
   sensor.
+- **Optional values from Home Assistant** (`voltage`, `energy`, …) with local
+  power sensors do not make the meter stale. An `unavailable` value is left
+  out (nominal voltage / frequency, last energy counters held); during a
+  Home Assistant disconnect the last received value stays in use.
 - Sensor filters that drop values (e.g. `throttle`) can also delay an
   `unavailable` (NaN) state.
 

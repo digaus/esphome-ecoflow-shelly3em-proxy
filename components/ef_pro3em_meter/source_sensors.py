@@ -36,6 +36,7 @@ import esphome.final_validate as fv
 
 CONF_ENERGY_RETURNED = "energy_returned"
 PHASES = (CONF_PHASE_A, CONF_PHASE_B, CONF_PHASE_C)
+POWER_KEYS = (CONF_POWER, CONF_TOTAL_POWER)
 
 ef_pro3em_meter_ns = cg.esphome_ns.namespace("ef_pro3em_meter")
 SensorSource = ef_pro3em_meter_ns.class_("SensorSource")
@@ -179,11 +180,31 @@ def _unit_factor(key, sensor_id, full_config):
     return accepted[unit], declaring.get(CONF_PLATFORM) == "homeassistant"
 
 
-def final_validate_sensors(config):
-    """Called from ef_pro3em_meter's FINAL_VALIDATE_SCHEMA with the `sensors:` block."""
+def _check_poll_interval(key, sensor_id, full_config, stale_timeout):
+    """A local power sensor must publish more often than stale_timeout, else the
+    freshness gate never finds it fresh. Only the declaring block's own
+    update_interval is checked: polling platforms store their default (often
+    60s) in the validated config; sub-sensors of a hub have none and are skipped."""
+    declaring = fv.get_declaring_config(sensor_id, full_config)
+    interval = declaring.get(CONF_UPDATE_INTERVAL)
+    if interval is None or interval.total_milliseconds < stale_timeout.total_milliseconds:
+        return
+    raise cv.Invalid(
+        f"sensors: '{key}' sensor '{sensor_id}' updates every {interval} "
+        f"(update_interval; 60s if not set), not more often than stale_timeout "
+        f"({stale_timeout}), so it is never fresh. Set a shorter update_interval "
+        "on that sensor or a longer stale_timeout"
+    )
+
+
+def final_validate_sensors(config, stale_timeout):
+    """Called from ef_pro3em_meter's FINAL_VALIDATE_SCHEMA with the `sensors:`
+    block and the meter's stale_timeout."""
     full = fv.full_config.get()
     for _, key, sensor_id in iter_slots(config):
-        _unit_factor(key, sensor_id, full)
+        _, is_ha = _unit_factor(key, sensor_id, full)
+        if key in POWER_KEYS and not is_ha:
+            _check_poll_interval(key, sensor_id, full, stale_timeout)
 
 
 async def sensors_to_code(meter, config, stale_timeout):
@@ -194,11 +215,13 @@ async def sensors_to_code(meter, config, stale_timeout):
     cg.add(src.set_update_interval(config[CONF_UPDATE_INTERVAL]))
     cg.add(src.set_stale_timeout(stale_timeout))
     cg.add(src.set_total_mode(CONF_TOTAL_POWER in config))
-    uses_ha = False
+    # Only HA power slots tie the source to the HA API link (review NB2): an
+    # optional HA slot (voltage, energy, ...) that goes NaN is simply absent.
+    power_from_ha = False
     for phase, key, sensor_id in iter_slots(config):
         factor, is_ha = _unit_factor(key, sensor_id, CORE.config)
-        uses_ha = uses_ha or is_ha
+        power_from_ha = power_from_ha or (is_ha and key in POWER_KEYS)
         sens = await cg.get_variable(sensor_id)
         cg.add(src.set_sensor(phase, FIELD_INDEX[key], sens, factor, is_ha))
-    cg.add(src.set_require_api(uses_ha))
+    cg.add(src.set_require_api(power_from_ha))
     cg.add(meter.set_source(src))

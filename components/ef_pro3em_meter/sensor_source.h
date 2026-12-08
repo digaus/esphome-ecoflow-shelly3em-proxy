@@ -26,7 +26,9 @@ class SensorSource : public EmSource {
   // The meter's stale_timeout: a local power sensor without a state callback
   // for this long is not fresh, so nothing is published.
   void set_stale_timeout(uint32_t ms) { this->max_age_ = ms; }
-  // true when at least one referenced sensor is `platform: homeassistant`.
+  // true when at least one power slot (power / total_power) is `platform:
+  // homeassistant`. Optional HA slots do not count: when they go NaN they are
+  // absent (review NB2).
   void set_require_api(bool require) { this->require_api_ = require; }
 
   // ---- EmSource ----

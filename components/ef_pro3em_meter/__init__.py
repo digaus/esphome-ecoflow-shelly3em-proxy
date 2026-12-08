@@ -45,9 +45,15 @@ def _identity_mac(value):
 
 def _check_update_interval(config):
     sensors = config.get(CONF_SENSORS)
-    if sensors is not None and sensors["update_interval"] >= config[CONF_STALE_TIMEOUT]:
+    # Margin (review NB4): at most half of stale_timeout, so one slow main-loop
+    # pass cannot let the meter's timeout fire before the next heartbeat.
+    if (
+        sensors is not None
+        and 2 * sensors["update_interval"].total_milliseconds
+        > config[CONF_STALE_TIMEOUT].total_milliseconds
+    ):
         raise cv.Invalid(
-            "sensors: update_interval must be shorter than stale_timeout "
+            "sensors: update_interval must be at most half of stale_timeout "
             "(the source re-publishes unchanged values at update_interval)"
         )
     return config
@@ -100,7 +106,7 @@ def _final_validate(config):
             "virtual meter answers over BLE only (no HTTP/WebSocket RPC)."
         )
     if CONF_SENSORS in config:
-        final_validate_sensors(config[CONF_SENSORS])
+        final_validate_sensors(config[CONF_SENSORS], config[CONF_STALE_TIMEOUT])
     return config
 
 

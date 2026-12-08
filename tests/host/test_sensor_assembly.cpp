@@ -347,6 +347,45 @@ static void test_freshness_mixed_total_and_unconfigured() {
   CHECK(t.fresh[0].seen);  // link state alone does not clear seen (only on_ha_link_lost does)
 }
 
+// Review NB2: local power, optional slots from HA (require_api false, so the
+// source passes link_ok = true and never calls on_ha_link_lost()). HA
+// 'unavailable' on an optional slot is NaN -> absent, never LINK_DOWN or a
+// frozen value; the local power keeps publishing.
+static void test_optional_ha_slots_with_local_power() {
+  SensorReadings r = three_power(100.0f, 200.0f, 300.0f);  // local power: is_ha false
+  for (int p = 0; p < 3; p++) {
+    set(r, p, FIELD_VOLTAGE, NAN);     // HA voltage unavailable
+    set(r, p, FIELD_ENERGY, NAN);      // HA energy unavailable
+    note_power_update(&r, p, 1000);
+  }
+  set(r, 1, FIELD_FREQUENCY, NAN);
+  CHECK(check_power_freshness(&r, true, 2000, 15000) == -1);
+  SampleIn s;
+  int bad = 7;
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  CHECK(bad == -1);
+  CHECK_NEAR(s.ph[0].power, 100.0);
+  CHECK_NEAR(s.ph[2].power, 300.0);
+  for (int p = 0; p < 3; p++) {
+    CHECK(std::isnan(s.ph[p].voltage));
+    CHECK(std::isnan(s.en[p].act) && std::isnan(s.en[p].act_ret));  // meter holds counters
+  }
+  CHECK(std::isnan(s.ph[1].freq));
+  // Even a link-loss call would not touch local power slots.
+  on_ha_link_lost(&r);
+  for (int p = 0; p < 3; p++)
+    CHECK(r.fresh[p].seen);
+  CHECK(check_power_freshness(&r, true, 2000, 15000) == -1);
+  // The HA values come back: used again with the next read.
+  for (int p = 0; p < 3; p++) {
+    r.raw[p][FIELD_VOLTAGE] = 231.0f;
+    r.raw[p][FIELD_ENERGY] = 5.0f;
+  }
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  CHECK_NEAR(s.ph[2].voltage, 231.0);
+  CHECK_NEAR(s.en[0].act, 5.0);
+}
+
 int main() {
   test_defaults();
   test_power_only_per_phase();
@@ -365,6 +404,7 @@ int main() {
   test_freshness_local_latch_and_wrap();
   test_freshness_ha();
   test_freshness_mixed_total_and_unconfigured();
+  test_optional_ha_slots_with_local_power();
   if (g_fail != 0) {
     std::printf("%d CHECK(S) FAILED\n", g_fail);
     return 1;
