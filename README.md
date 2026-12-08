@@ -147,7 +147,14 @@ shows `BLE off` while the stack is off. Only one `ef_pro3em_proxy` switch is
 allowed (config validation). The switch restores no state: `restore_mode`
 other than `DISABLED`, `restore_state` and `initial_state` are rejected; for BLE
 on from boot use `ble_mode: always`. If the BLE stack fails to start, the switch
-shows off. Do not combine the switch with your own `ble.enable` /
+shows off. Switching BLE on is refused while the ESP's largest free memory block
+is too small for the Bluetooth stack (it would crash otherwise): the switch stays
+off (reload the page if the toggle still shows on); the Status text shows
+`BLE refused (low memory)` and the log says why; stop other memory users (cloud
+MQTT session, WebSocket clients) or restart, then switch it on again. With
+`ble_mode: always` the start at boot is not checked (plenty of memory is free
+right after boot); a later switch-on is. Right after a restart there is enough
+memory, so a switch-on is not refused. Do not combine the switch with your own `ble.enable` /
 `ble.disable` automations (the proxy follows them, but its timer then starts
 over).
 
@@ -271,6 +278,17 @@ Behaviour differences to the forwarding proxy:
 the ESP's flash (NVS) and is never logged or returned by `MQTT.GetConfig`. Like
 the LAN RPC in general, `MQTT.SetConfig` has no authentication: any client on
 your LAN can overwrite the stored credentials.
+
+**Updating an onboarded device to firmware with the MQTT client (`mqtt_client:`):**
+an MQTT config that the EcoFlow app stored under older firmware is kept, but the
+ESP does **not** connect with it: "Cloud MQTT" shows `not armed` and
+`MQTT.GetStatus` reports `connected:false`. This prevents an updated test or
+spare device from going online with a real meter's cloud identity unnoticed.
+To use the stored config, re-arm it once:
+`curl -X POST http://<esp>/rpc -d '{"id":1,"method":"MQTT.SetConfig","params":{"config":{"enable":true}}}'`
+(keeps all other settings), or onboard the meter again in the EcoFlow app. To
+drop it instead, send `MQTT.SetConfig` with `"enable":false` and the strings
+set to `null`.
 
 ### Data source: ESPHome / Home Assistant sensors (`sensors:`)
 
