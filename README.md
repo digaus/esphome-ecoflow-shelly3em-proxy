@@ -157,10 +157,11 @@ switch shows on, and about 1 s later the ESP restarts and comes up with BLE on
 seconds: meter data (HTTP, WebSocket, BLE RPC), the cloud MQTT session (it
 reconnects by itself) and the Home Assistant connection. If even the fresh start
 does not have enough memory, BLE stays off, the Status text shows
-`BLE refused (low memory)`, and the ESP does not restart again by itself;
-switching on is then refused until the next restart. With `ble_mode: always` the start at boot
-is not checked (plenty of memory is free right after boot); a later switch-on
-behaves as described. Do not combine the switch with your own `ble.enable` /
+`BLE refused (low memory)`, and the ESP does not restart again by itself; a
+later switch-on in that boot is refused without a restart while the memory is
+still too fragmented. With `ble_mode: always` the start at boot is not checked
+(plenty of memory is free right after boot); a later switch-on behaves as
+described. Do not combine the switch with your own `ble.enable` /
 `ble.disable` automations (the proxy follows them, but its timer then starts
 over).
 
@@ -300,9 +301,9 @@ or Home Assistant example) is not armed either: after switching to a build with
 
 **While BLE is on, the virtual meter sends no live data notifications**
 (with `ble_mode: on_demand`, the default): from switching BLE on until it is
-off again there are no `em:0` / `emdata:0` notifications to the cloud and no
-`NotifyStatus` to WebSocket clients; requests (`EM.GetStatus`, `Shelly.GetStatus`
-over BLE, HTTP, WebSocket or MQTT) are still answered. Onboarding in the EcoFlow
+off again there are no `em:0` notifications to the cloud and no `NotifyStatus`
+to WebSocket clients; requests (`EM.GetStatus`, `Shelly.GetStatus` over BLE,
+HTTP or WebSocket) are still answered. Onboarding in the EcoFlow
 app needs only BLE and the cloud MQTT connection, and the ESP has too little
 memory for BLE, TLS and the full notification stream at the same time. Switch BLE
 off after onboarding (or let `ble_timeout` do it): the notifications resume at
