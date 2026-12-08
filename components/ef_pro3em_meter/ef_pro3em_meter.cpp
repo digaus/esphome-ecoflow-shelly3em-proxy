@@ -41,6 +41,11 @@ const EfPro3emMeter::Handler EfPro3emMeter::HANDLERS[EfPro3emMeter::NUM_HANDLERS
     {"MQTT.GetStatus", &EfPro3emMeter::rpc_mqtt_status_},
     {"BLE.SetConfig", &EfPro3emMeter::rpc_ack_set_config_},
     {"Sys.SetConfig", &EfPro3emMeter::rpc_ack_set_config_},
+    {"Script.List", &EfPro3emMeter::rpc_script_list_},
+    {"Script.Create", &EfPro3emMeter::rpc_script_create_},
+    {"Script.PutCode", &EfPro3emMeter::rpc_script_put_code_},
+    {"Script.Start", &EfPro3emMeter::rpc_script_start_},
+    {"Script.Stop", &EfPro3emMeter::rpc_script_stop_},
 };
 // Answered by EfPro3emProxy::dispatch_sync() itself (handle_rpc returns false).
 static const char *const BASE_METHODS[] = {"Shelly.GetDeviceInfo", "Shelly.CheckForUpdate", "Shelly.Update",
@@ -68,6 +73,11 @@ void EfPro3emMeter::setup() {
                     "the MQTT client will not connect. Re-arm with MQTT.SetConfig "
                     "(e.g. {\"config\":{\"enable\":true}}) or re-onboard in the app");
   }
+  this->script_pref_ = global_preferences->make_preference<ScriptPref>(fnv1_hash("ef_pro3em_meter_script_v1"));
+  ScriptPref sp{};
+  if (this->script_pref_.load(&sp) && script_from_pref(sp, &this->script_))
+    ESP_LOGI(TAG, "Script slot restored: name=%s heartbeat=%s (not running; code is not persisted)",
+             this->script_.name.empty() ? "null" : this->script_.name.c_str(), YESNO(this->script_.hb.ok));
   if (this->source_ != nullptr)
     this->source_->setup(this);
   if (this->mqtt_link_ != nullptr)
@@ -111,6 +121,8 @@ void EfPro3emMeter::dump_config() {
                 (unsigned) this->fail_count_);
   ESP_LOGCONFIG(TAG, "  MQTT config stored: %s  MQTT client: %s", YESNO(this->mqtt_configured()),
                 this->mqtt_link_ != nullptr ? "yes" : "no (MQTT.GetStatus reports connected:false)");
+  ESP_LOGCONFIG(TAG, "  script slot: %s%s", this->script_.exists ? "exists" : "empty",
+                this->script_.running ? ", running" : "");
 }
 
 std::string EfPro3emMeter::identity_mac() {
@@ -328,6 +340,54 @@ std::string EfPro3emMeter::rpc_mqtt_status_(const Call &c) {
 std::string EfPro3emMeter::rpc_ack_set_config_(const Call &c) {
   ESP_LOGD(TAG, "  %s acknowledged, params ignored (virtual meter)", c.method.c_str());
   return result_envelope(c.id_tok, this->src_(), "{\"restart_required\":false}");
+}
+
+// ===========================================================================
+// Script.* (PLAN_B4)
+// ===========================================================================
+std::string EfPro3emMeter::script_reply_(const Call &c, const ScriptResult &r, bool persist) {
+  if (r.code != 0)
+    return error_envelope(c.id_tok, this->src_(), r.code, r.message);
+  if (persist) {
+    ScriptPref p = script_to_pref(this->script_);
+    if (!this->script_pref_.save(&p) || !global_preferences->sync())
+      ESP_LOGW(TAG, "Script slot could not be saved to flash");
+  }
+  return result_envelope(c.id_tok, this->src_(), r.json);
+}
+
+std::string EfPro3emMeter::rpc_script_list_(const Call &c) {
+  return script_reply_(c, script_list(this->script_), false);
+}
+
+std::string EfPro3emMeter::rpc_script_create_(const Call &c) {
+  return script_reply_(c, script_create(&this->script_, c.frame), true);
+}
+
+std::string EfPro3emMeter::rpc_script_put_code_(const Call &c) {
+  // The code is not logged (it contains the cloud's device id); only its length.
+  ScriptResult r = script_put_code(&this->script_, c.frame);
+  if (r.created)
+    ESP_LOGI(TAG, "Script slot 1 created implicitly by Script.PutCode (no Script.Create seen)");
+  ESP_LOGD(TAG, "Script.PutCode: %s, %u chars stored", r.code == 0 ? "ok" : "rejected",
+           (unsigned) this->script_.code.size());
+  return script_reply_(c, r, r.created);  // persist only a newly created slot
+}
+
+std::string EfPro3emMeter::rpc_script_start_(const Call &c) {
+  ScriptResult r = script_start(&this->script_, c.frame);
+  if (r.created)
+    ESP_LOGI(TAG, "Script slot 1 created implicitly by Script.Start (no Script.Create seen)");
+  if (r.code == 0)
+    ESP_LOGI(TAG, "Script 1 started (heartbeat %s)", this->script_.hb.ok ? "recognised" : "not recognised");
+  return script_reply_(c, r, true);  // persists the parsed interval/topic
+}
+
+std::string EfPro3emMeter::rpc_script_stop_(const Call &c) {
+  ScriptResult r = script_stop(&this->script_, c.frame);
+  if (r.code == 0)
+    ESP_LOGI(TAG, "Script 1 stopped");
+  return script_reply_(c, r, false);
 }
 
 }  // namespace esphome::ef_pro3em_meter

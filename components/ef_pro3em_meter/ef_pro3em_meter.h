@@ -13,6 +13,7 @@
 #include "em_source.h"
 #include "meter_rpc_util.h"
 #include "mqtt_link.h"
+#include "script_emu.h"
 
 #include <functional>
 #include <string>
@@ -84,6 +85,9 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   // NotifyStatus, per-minute emdata aggregates). Register during setup(); there is
   // no removal.
   void add_on_sample_callback(std::function<void()> &&cb) { this->sample_callback_.add(std::move(cb)); }
+  // PLAN_B4: the single emulated script slot (main loop only). The MQTT link
+  // reads it to publish the heartbeat and script:1 NotifyStatus.
+  const ScriptSlot &script() const { return this->script_; }
 
  protected:
   using Call = ef_pro3em_proxy::RpcCall;
@@ -91,7 +95,7 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
     const char *method;  // compared case-insensitively
     std::string (EfPro3emMeter::*fn)(const Call &);
   };
-  static constexpr size_t NUM_HANDLERS = 12;
+  static constexpr size_t NUM_HANDLERS = 17;
   static const Handler HANDLERS[NUM_HANDLERS];
 
   std::string src_() const { return this->proxy_->ef_id(); }
@@ -111,6 +115,13 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   std::string rpc_mqtt_get_config_(const Call &c);
   std::string rpc_mqtt_status_(const Call &c);
   std::string rpc_ack_set_config_(const Call &c);
+  std::string rpc_script_list_(const Call &c);
+  std::string rpc_script_create_(const Call &c);
+  std::string rpc_script_put_code_(const Call &c);
+  std::string rpc_script_start_(const Call &c);
+  std::string rpc_script_stop_(const Call &c);
+  // Envelope for a ScriptResult; persist=true saves the slot metadata first.
+  std::string script_reply_(const Call &c, const ScriptResult &r, bool persist);
 
   ef_pro3em_proxy::EfPro3emProxy *proxy_{nullptr};
   EmSource *source_{nullptr};
@@ -135,6 +146,8 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
 
   ESPPreferenceObject mqtt_pref_;
   MqttConfig mqtt_{};
+  ScriptSlot script_{};
+  ESPPreferenceObject script_pref_;
 };
 
 }  // namespace esphome::ef_pro3em_meter
