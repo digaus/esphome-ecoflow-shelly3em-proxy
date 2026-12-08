@@ -261,12 +261,37 @@ forwarding.
 **Status:** preview. Data sources: ESPHome / Home Assistant sensors
 (`sensors:`) and Shelly 3EM **Gen1** over HTTP (`shelly_gen1:`), see below.
 The example `ef-pro3em-meter.yaml` feeds a fixed test sample from a lambda
-(`id(virt_meter).publish_sample(...)`, behind the "Test Feed" switch). An
-MQTT connection to the EcoFlow cloud is planned.
+(`id(virt_meter).publish_sample(...)`, behind the "Test Feed" switch). The
+ESP can connect to the EcoFlow cloud itself (`mqtt_client:`, see below).
 
-**EcoFlow onboarding cannot complete yet:** the app stores the MQTT credentials
-via `MQTT.SetConfig` (they are persisted on the ESP), but `MQTT.GetStatus`
-reports `connected:false` until the MQTT client exists.
+**Cloud MQTT (`mqtt_client:`):** with the `mqtt_client:` sub-block the ESP
+connects to the broker the EcoFlow app stores via `MQTT.SetConfig` (EcoFlow
+cloud), answers the cloud's RPC on `<prefix>/rpc` and publishes `em:0` (every
+`em_notify_interval`, default 1 s, range 1–15 s), `emdata:0` and the per-minute
+data record. If the cloud throttles or disconnects, raise `em_notify_interval`.
+The "Cloud MQTT" text sensor shows the connection state. Settings are applied
+live (`Shelly.Reboot` stays ignored). Whether EcoFlow accepts the virtual meter
+is not verified yet. The sub-block configures with every data source; heap was
+measured with the test feed. Only `ef-pro3em-meter.yaml` has it: add the same
+`mqtt_client:` lines to the `ef_pro3em_meter:` block of
+`ef-pro3em-meter-gen1.yaml` / `-ha.yaml`. Turn the BLE switch on before
+onboarding (see above) and off again once the app has finished: with BLE on and
+heavy LAN load (WebSocket clients plus frequent HTTP polling) the network can
+stall for minutes, and `ble_mode: always` is not recommended under such load
+(the ESP can run out of memory and restart).
+
+TLS: as long as a password is stored the ESP only talks to a broker whose
+certificate is issued by the bundled EcoFlow CA for the configured host name,
+whatever `ssl_ca` says. `allow_insecure_tls: true` is for local tests only: it
+allows `ssl_ca: "*"` while **no** password is stored.
+
+`Script.*`: the cloud installs a small script. The ESP cannot run Shelly
+scripts; it stores the script, recognises the timer interval and the publish
+topic, and publishes the same heartbeat natively. Other scripts are accepted
+but do nothing (warning in the log).
+
+If `identity_mac` is the MAC of a real meter that is still online, both fight
+for the same MQTT client id.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
@@ -283,7 +308,7 @@ Behaviour differences to the forwarding proxy:
 - `Shelly.Reboot` is acknowledged but **ignored**.
 - `BLE.SetConfig` / `Sys.SetConfig` are acknowledged without effect.
 - `EMData.GetStatus` returns an error until the source delivers energy counters.
-- Methods the virtual meter does not implement (e.g. `Script.*`, `Shelly.GetConfig`) answer `404`.
+- Methods the virtual meter does not implement (e.g. `Shelly.GetConfig`) answer `404`; `Script.*` is emulated (see above).
 - `select: - platform: ef_pro3em_proxy` is rejected by config validation.
 - The identity is the ESP's own MAC: a setup onboarded in forwarding mode must be re-onboarded in the app.
 
@@ -307,16 +332,16 @@ or Home Assistant example) is not armed either: after switching to a build with
 
 **While BLE is on, the virtual meter sends no live data notifications**
 (with `ble_mode: on_demand`, the default): from switching BLE on until it is
-off again there are no `em:0` notifications to the cloud and no `NotifyStatus`
-to WebSocket clients; requests (`EM.GetStatus`, `Shelly.GetStatus` over BLE,
-HTTP or WebSocket) are still answered. Onboarding in the EcoFlow
-app needs only BLE and the cloud MQTT connection, and the ESP has too little
-memory for BLE, TLS and the full notification stream at the same time. Switch BLE
-off after onboarding (or let `ble_timeout` do it): the notifications resume at
-once. With `ble_timeout: 0s` they stay paused until you switch BLE off. With
-`ble_mode: always` nothing is paused. If memory runs low, single periodic
-notifications are skipped (log warning `… skipped for low memory`) instead of
-crashing the ESP.
+off again there are no `em:0` / `emdata:0` notifications to the cloud and no
+`NotifyStatus` to WebSocket clients; requests (`EM.GetStatus`,
+`Shelly.GetStatus` over BLE, HTTP, WebSocket or MQTT) are still answered.
+Onboarding in the EcoFlow app needs only BLE and the cloud MQTT connection, and
+the ESP has too little memory for BLE, TLS and the full notification stream at
+the same time. Switch BLE off after onboarding (or let `ble_timeout` do it):
+the notifications resume at once. With `ble_timeout: 0s` they stay paused until
+you switch BLE off. With `ble_mode: always` nothing is paused. If memory runs
+low, single periodic notifications are skipped (log warning
+`… skipped for low memory`) instead of crashing the ESP.
 
 ### Data source: ESPHome / Home Assistant sensors (`sensors:`)
 
@@ -448,6 +473,7 @@ ef-pro3em-meter-gen1.yaml     virtual meter fed by a Shelly 3EM Gen1
 ef-pro3em-meter-ha.yaml       virtual meter fed by Home Assistant sensors
 tests/host/                   host-side unit tests (plain C++, no framework)
 tests/fake_gen1/              stdlib fake Shelly 3EM Gen1 for tests
+tests/tools/                  fake MQTT broker for device tests (stdlib Python)
 ```
 
 ## Roadmap / Enhancement ideas
