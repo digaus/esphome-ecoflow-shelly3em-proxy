@@ -1032,8 +1032,6 @@ void EfPro3emProxy::ble_demand_tick_() {
       // Cancel only an external ble.enable queued in the same loop pass: ENABLE -> DISABLED;
       // a no-op when DISABLED (ble.cpp request_state_). The always-mode boot enable never gets here.
       ble->disable();
-      // Publish OFF even if OFF was published last: the UI showed ON optimistically.
-      this->ble_pub_valid_ = false;
       break;
     case BleCmd::BEGIN_STOP: {
       if (this->ble_demand_.take_auto_off()) {
