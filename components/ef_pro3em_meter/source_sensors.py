@@ -131,6 +131,7 @@ def _check_layout(config):
             )
     return config
 
+
 SENSORS_SCHEMA = cv.All(
     cv.Schema(
         {

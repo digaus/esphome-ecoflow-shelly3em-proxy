@@ -377,7 +377,9 @@ crashing the ESP.
 **Behaviour changes in this version:** `em:0` to the cloud and `NotifyStatus`
 to WebSocket clients are sent when the values change (restore the old 1 Hz
 stream with `em_notify_interval: 1s` / `notify_interval: 1s`); a `total_power`
-sensor is split equally onto the phases (restore with `total_split: phase_a`).
+sensor is split equally onto the phases, power and energy counters (the
+per-phase energy counters step once at the update, totals unchanged; restore
+with `total_split: phase_a`).
 
 ### Data source: ESPHome / Home Assistant sensors (`sensors:`)
 
