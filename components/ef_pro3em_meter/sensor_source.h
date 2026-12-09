@@ -22,6 +22,7 @@ class SensorSource : public EmSource {
   // used for the power slot).
   void set_sensor(uint8_t phase, uint8_t field, sensor::Sensor *s, float scale, bool is_ha);
   void set_total_mode(bool total) { this->readings_.total_mode = total; }
+  void set_total_split(TotalSplit s) { this->readings_.total_split = s; }  // PLAN_B5
   void set_update_interval(uint32_t ms) { this->update_interval_ = ms; }
   // The meter's stale_timeout: a local power sensor without a state callback
   // for this long is not fresh, so nothing is published.

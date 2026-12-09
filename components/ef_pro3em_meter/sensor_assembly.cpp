@@ -42,6 +42,25 @@ bool read_energy(const SensorReadings &r, int p, EnergyIn *en) {
   return true;
 }
 
+// One set of installation counters onto the three phases (PLAN_B5). equal: E/3 each;
+// else all on phase a, b/c 0 Wh. No counters (act not finite): all stay NAN, so
+// derive_emdata() reports no energy (EMData error), as before.
+void split_energy(const EnergyIn &tot, bool equal, EnergyIn en[3]) {
+  if (!std::isfinite(tot.act))
+    return;
+  for (int p = 0; p < 3; p++) {
+    if (equal) {
+      en[p].act = tot.act / 3.0;
+      en[p].act_ret = std::isfinite(tot.act_ret) ? tot.act_ret / 3.0 : NAN;  // NAN counts as 0
+    } else if (p == 0) {
+      en[p] = tot;
+    } else {
+      en[p].act = 0.0;
+      en[p].act_ret = 0.0;
+    }
+  }
+}
+
 }  // namespace
 
 AssembleResult assemble_sample(const SensorReadings &r, bool link_ok, SampleIn *out, int *bad_phase) {
@@ -66,19 +85,25 @@ AssembleResult assemble_sample(const SensorReadings &r, bool link_ok, SampleIn *
   }
 
   bool energy_ok = true;
-  for (int p = 0; p < phases; p++)
-    energy_ok = read_energy(r, p, &out->en[p]) && energy_ok;
-
   if (r.total_mode) {
-    for (int p = 1; p < 3; p++) {
-      out->ph[p].power = 0.0f;
-      out->ph[p].voltage = out->ph[0].voltage;
-      out->ph[p].freq = out->ph[0].freq;
-      if (std::isfinite(out->en[0].act)) {
-        out->en[p].act = 0.0;
-        out->en[p].act_ret = 0.0;
+    EnergyIn tot;
+    energy_ok = read_energy(r, 0, &tot);
+    split_energy(tot, r.total_split == TotalSplit::EQUAL, out->en);
+    const float p_total = out->ph[0].power;
+    const float share = p_total / 3.0f;
+    for (int p = 0; p < 3; p++) {
+      if (r.total_split == TotalSplit::EQUAL)
+        out->ph[p].power = (p == 2) ? p_total - 2.0f * share : share;  // exact: 2a and P - 2a are exact
+      else if (p > 0)
+        out->ph[p].power = 0.0f;
+      if (p > 0) {
+        out->ph[p].voltage = out->ph[0].voltage;
+        out->ph[p].freq = out->ph[0].freq;
       }
     }
+  } else {
+    for (int p = 0; p < 3; p++)
+      energy_ok = read_energy(r, p, &out->en[p]) && energy_ok;
   }
   if (!energy_ok) {
     for (auto &e : out->en)

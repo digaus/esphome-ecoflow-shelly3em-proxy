@@ -181,6 +181,7 @@ static void test_unusable_energy_drops_all_energy() {
 static void test_total_mode() {
   SensorReadings r;
   r.total_mode = true;
+  r.total_split = TotalSplit::PHASE_A;
   set(r, 0, FIELD_POWER, -0.8f, 1000.0f);  // kW, exporting
   set(r, 0, FIELD_VOLTAGE, 232.0f);
   set(r, 0, FIELD_FREQUENCY, 50.02f);
@@ -211,6 +212,7 @@ static void test_total_mode() {
 static void test_total_mode_minimal_and_missing() {
   SensorReadings r;
   r.total_mode = true;
+  r.total_split = TotalSplit::PHASE_A;
   set(r, 0, FIELD_POWER, 300.0f);
   SampleIn s;
   int bad;
@@ -229,6 +231,7 @@ static void test_total_mode_unusable_energy() {
   for (float e : bad_energy) {
     SensorReadings r;
     r.total_mode = true;
+    r.total_split = TotalSplit::PHASE_A;
     set(r, 0, FIELD_POWER, 300.0f);
     set(r, 0, FIELD_ENERGY, e);
     set(r, 0, FIELD_ENERGY_RETURNED, 10.0f);
@@ -241,6 +244,7 @@ static void test_total_mode_unusable_energy() {
   }
   SensorReadings r;  // valid energy, NAN energy_returned (en[0].act is set before the failure)
   r.total_mode = true;
+  r.total_split = TotalSplit::PHASE_A;
   set(r, 0, FIELD_POWER, 300.0f);
   set(r, 0, FIELD_ENERGY, 1000.0f);
   set(r, 0, FIELD_ENERGY_RETURNED, NAN);
@@ -290,6 +294,7 @@ static void test_freshness_local() {
 static void test_freshness_local_latch_and_wrap() {
   SensorReadings r;
   r.total_mode = true;
+  r.total_split = TotalSplit::PHASE_A;
   set(r, 0, FIELD_POWER, 100.0f);
   note_power_update(&r, 0, 0xFFFFF000u);
   CHECK(check_power_freshness(&r, true, 0x00001000u, 15000) == -1);  // 8192 ms across the wrap
@@ -337,6 +342,7 @@ static void test_freshness_mixed_total_and_unconfigured() {
   CHECK(check_power_freshness(&none, true, 0, 15000) == -1);
   SensorReadings t;  // total mode checks slot 0 only
   t.total_mode = true;
+  t.total_split = TotalSplit::PHASE_A;
   set(t, 0, FIELD_POWER, 1.0f);
   note_power_update(&t, 0, 0);
   note_power_update(&t, 5, 0);  // out of range: ignored
@@ -386,6 +392,82 @@ static void test_optional_ha_slots_with_local_power() {
   CHECK_NEAR(s.en[0].act, 5.0);
 }
 
+static void test_total_split_equal() {
+  SensorReadings r;
+  r.total_mode = true;  // total_split defaults to EQUAL
+  CHECK(r.total_split == TotalSplit::EQUAL);
+  set(r, 0, FIELD_POWER, -0.8f, 1000.0f);  // kW, exporting
+  set(r, 0, FIELD_VOLTAGE, 232.0f);
+  set(r, 0, FIELD_FREQUENCY, 50.02f);
+  set(r, 0, FIELD_ENERGY, 4321.0f, 1000.0f);
+  set(r, 0, FIELD_ENERGY_RETURNED, 12.0f, 1000.0f);
+  SampleIn s;
+  int bad;
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  for (int p = 0; p < 3; p++) {
+    CHECK_NEAR(s.ph[p].power, -800.0 / 3.0);
+    CHECK_NEAR(s.ph[p].voltage, 232.0);
+    CHECK_NEAR(s.ph[p].freq, 50.02);
+    CHECK_NEAR(s.en[p].act, 4321000.0 / 3.0);
+    CHECK_NEAR(s.en[p].act_ret, 12000.0 / 3.0);
+    CHECK(std::isnan(s.ph[p].current) && std::isnan(s.ph[p].pf));  // derived later
+  }
+  EmOut e = derive_em(s, DeriveOpts{});
+  CHECK(e.total_act_power == -800.0f);  // bit-exact: a = b = P/3, c = P - 2a
+  for (int p = 0; p < 3; p++) {
+    CHECK_NEAR(e.ph[p].current, (800.0 / 3.0) / 232.0);  // |P/3| / V (derive_phase rule)
+    CHECK_NEAR(e.ph[p].pf, 1.0);
+  }
+  CHECK_NEAR(e.total_current, 800.0 / 232.0);
+  EmDataOut d = derive_emdata(s);
+  CHECK(d.valid);
+  CHECK(fmt_num(d.total_act, 2) == fmt_num(4321000.0, 2));      // totals as printed
+  CHECK(fmt_num(d.total_act_ret, 2) == fmt_num(12000.0, 2));
+}
+
+static void test_total_split_equal_exact_totals() {
+  static const float P[] = {1000.0f, -800.0f, 0.1f, 12345.678f, -0.3f, 3.0f, 29999.9f};
+  for (float pw : P) {
+    SensorReadings r;
+    r.total_mode = true;
+    set(r, 0, FIELD_POWER, pw);
+    SampleIn s;
+    int bad;
+    CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+    CHECK(derive_em(s, DeriveOpts{}).total_act_power == pw);
+    CHECK(s.ph[0].power == s.ph[1].power);
+  }
+  static const double E[] = {0.0, 1.0, 1234567.89, 4321000.0, 99999999.99};
+  for (double en : E) {
+    SensorReadings r;
+    r.total_mode = true;
+    set(r, 0, FIELD_POWER, 0.0f);
+    set(r, 0, FIELD_ENERGY, static_cast<float>(en));
+    SampleIn s;
+    int bad;
+    CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+    CHECK(s.en[0].act == s.en[1].act && s.en[1].act == s.en[2].act);  // equal, monotone per phase
+    CHECK(fmt_num(derive_emdata(s).total_act, 2) == fmt_num(static_cast<double>(static_cast<float>(en)), 2));
+    CHECK(derive_emdata(s).total_act_ret == 0.0);  // no energy_returned -> 0
+  }
+}
+
+static void test_total_split_equal_missing_energy() {
+  SensorReadings r;
+  r.total_mode = true;
+  set(r, 0, FIELD_POWER, 300.0f);
+  SampleIn s;
+  int bad;
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  for (int p = 0; p < 3; p++)
+    CHECK(std::isnan(s.en[p].act));  // no counters: EMData error stays
+  set(r, 0, FIELD_ENERGY, -5.0f);    // configured but unusable: all energy NAN (meter holds counters)
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  for (int p = 0; p < 3; p++)
+    CHECK(std::isnan(s.en[p].act) && std::isnan(s.en[p].act_ret));
+  CHECK_NEAR(s.ph[2].power, 100.0);  // power is still split
+}
+
 int main() {
   test_defaults();
   test_power_only_per_phase();
@@ -405,6 +487,9 @@ int main() {
   test_freshness_ha();
   test_freshness_mixed_total_and_unconfigured();
   test_optional_ha_slots_with_local_power();
+  test_total_split_equal();
+  test_total_split_equal_exact_totals();
+  test_total_split_equal_missing_energy();
   if (g_fail != 0) {
     std::printf("%d CHECK(S) FAILED\n", g_fail);
     return 1;

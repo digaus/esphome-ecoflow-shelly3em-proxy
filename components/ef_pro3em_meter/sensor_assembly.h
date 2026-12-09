@@ -27,6 +27,10 @@ struct PowerFreshness {
   uint32_t last_ms = 0;  // millis() of the last state callback
 };
 
+// PLAN_B5: distribution of a single total_power (and its energy counters) onto the
+// phases. EQUAL: 1/3 each (YAML default). PHASE_A: all on phase a, b/c 0 W / 0 Wh (PLAN_B3).
+enum class TotalSplit : uint8_t { EQUAL, PHASE_A };
+
 // One read of all configured sensors.
 // - has[p][f]:   a sensor is configured for this slot (set once by codegen).
 // - raw[p][f]:   sensor->state (NAN: no state yet or HA unavailable/unknown).
@@ -37,6 +41,7 @@ struct PowerFreshness {
 // energy_returned of the whole installation).
 struct SensorReadings {
   bool total_mode = false;
+  TotalSplit total_split = TotalSplit::EQUAL;  // total_mode only (PLAN_B5)
   bool has[3][NUM_FIELDS];
   float raw[3][NUM_FIELDS];
   float scale[3][NUM_FIELDS];
@@ -57,8 +62,10 @@ enum class AssembleResult : uint8_t { OK, POWER_MISSING, NOT_FRESH, LINK_DOWN };
 //   or negative -> all energy NAN for this sample (the meter holds its last
 //   counters instead of showing a drop). A slot that is not configured
 //   (energy_returned) counts as 0 via derive_emdata().
-// - total_mode: phase a gets total power and energy, phases b/c get 0 W and
-//   0 Wh; voltage and frequency apply to all three phases.
+// - total_mode: voltage and frequency apply to all three phases. total_split EQUAL:
+//   power P -> a = b = P/3, c = P - 2a (bit-exact sum); energy counters E -> E/3 on each
+//   phase (each phase stays monotone; sum equals E to <= 2 ulp). PHASE_A: phase a gets
+//   total power and energy, phases b/c 0 W and 0 Wh (if energy is configured).
 AssembleResult assemble_sample(const SensorReadings &r, bool link_ok, SampleIn *out, int *bad_phase);
 
 // Wrap-safe publish scheduling on millis(): due when the last attempt is at

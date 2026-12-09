@@ -5,8 +5,9 @@ Two mutually exclusive layouts:
 - per phase: `phase_a` / `phase_b` / `phase_c`, each with a required `power`
   and optional `voltage`, `current`, `power_factor`, `frequency`, `energy`,
   `energy_returned`;
-- single total: `total_power` (all power on phase a, phases b/c 0 W) with
-  optional `voltage`, `frequency`, `energy`, `energy_returned`.
+- single total: `total_power` (split equally onto phases a/b/c by default,
+  `total_split: phase_a` puts it all on phase a) with optional `voltage`,
+  `frequency`, `energy`, `energy_returned`.
 
 Units come from the referenced sensor's `unit_of_measurement` and are
 converted to the base units W, V, A, Hz, Wh (power factor 0..1).
@@ -41,6 +42,9 @@ POWER_KEYS = (CONF_POWER, CONF_TOTAL_POWER)
 
 ef_pro3em_meter_ns = cg.esphome_ns.namespace("ef_pro3em_meter")
 SensorSource = ef_pro3em_meter_ns.class_("SensorSource")
+CONF_TOTAL_SPLIT = "total_split"
+TotalSplit = ef_pro3em_meter_ns.enum("TotalSplit", is_class=True)
+TOTAL_SPLITS = {"equal": TotalSplit.EQUAL, "phase_a": TotalSplit.PHASE_A}
 
 # C++ SensorField index (sensor_assembly.h) per YAML key. total_power uses
 # the power slot of phase a.
@@ -100,6 +104,8 @@ def _check_layout(config):
             "sensors: set 'phase_a', 'phase_b' and 'phase_c' (each with 'power'), "
             "or a single 'total_power'"
         )
+    if not total and CONF_TOTAL_SPLIT in config:
+        raise cv.Invalid("sensors: 'total_split' is only valid with 'total_power'")
     if not total and top_level:
         raise cv.Invalid(
             f"sensors: '{top_level[0]}' at this level is only valid with 'total_power'; "
@@ -126,6 +132,7 @@ SENSORS_SCHEMA = cv.All(
             cv.Optional(CONF_PHASE_B): PHASE_SCHEMA,
             cv.Optional(CONF_PHASE_C): PHASE_SCHEMA,
             cv.Optional(CONF_TOTAL_POWER): _SENSOR,
+            cv.Optional(CONF_TOTAL_SPLIT): cv.enum(TOTAL_SPLITS, lower=True),
             cv.Optional(CONF_VOLTAGE): _SENSOR,
             cv.Optional(CONF_FREQUENCY): _SENSOR,
             cv.Optional(CONF_ENERGY): _SENSOR,
@@ -222,6 +229,9 @@ async def sensors_to_code(meter, config, stale_timeout):
     cg.add(src.set_update_interval(config[CONF_UPDATE_INTERVAL]))
     cg.add(src.set_stale_timeout(stale_timeout))
     cg.add(src.set_total_mode(CONF_TOTAL_POWER in config))
+    if CONF_TOTAL_POWER in config:
+        # PLAN_B5 (Human decision 2026-12-09): default equal split of power and energy.
+        cg.add(src.set_total_split(TOTAL_SPLITS[config.get(CONF_TOTAL_SPLIT, "equal")]))
     # Only HA power slots tie the source to the HA API link (review NB2): an
     # optional HA slot (voltage, energy, ...) that goes NaN is simply absent.
     power_from_ha = False

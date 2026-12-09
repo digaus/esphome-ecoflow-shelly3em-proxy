@@ -153,8 +153,10 @@ void SensorSource::log_result_(AssembleResult r, int bad_phase) {
 }
 
 void SensorSource::dump_config() {
-  ESP_LOGCONFIG(TAG, "  sensors: %s, update interval %u ms, local max age %u ms, requires HA API: %s",
-                this->readings_.total_mode ? "total_power (all on phase a)" : "per phase",
+  const char *mode = !this->readings_.total_mode ? "per phase"
+                     : this->readings_.total_split == TotalSplit::EQUAL ? "total_power (split equally onto a/b/c)"
+                                                                         : "total_power (all on phase a)";
+  ESP_LOGCONFIG(TAG, "  sensors: %s, update interval %u ms, local max age %u ms, requires HA API: %s", mode,
                 (unsigned) this->update_interval_, (unsigned) this->max_age_, YESNO(this->require_api_));
   for (int p = 0; p < 3; p++) {
     for (int f = 0; f < NUM_FIELDS; f++) {
