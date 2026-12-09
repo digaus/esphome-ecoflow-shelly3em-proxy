@@ -53,6 +53,15 @@ bool answer_from_other_device(const std::string &resp, const std::string &expect
 // selected target.
 std::string pick_target_ip(const std::vector<std::string> &announced, const std::string &current);
 
+// sta_ip of the forward proxy's locally answered WiFi.GetStatus (PLAN_C2).
+// direct (lan_mode: direct): target_ip (the selected Shelly's IP), so the client talks to
+// the real meter itself, also while the target is lost; own_ip while target_suspect (another
+// device answers at target_ip) or if target_ip is empty (defensive).
+// proxy (direct = false): own_ip, the client talks to the ESP's RPC server.
+// "0.0.0.0" if the chosen value is empty (unchanged fallback).
+std::string wifi_status_ip(bool direct, const std::string &own_ip, const std::string &target_ip,
+                           bool target_suspect);
+
 // max_results for the full _shelly._tcp browse, from the free internal heap in bytes:
 // (free - BROWSE_HEAP_RESERVE) / BROWSE_RESULT_BYTES, clamped to
 // [BROWSE_MIN_RESULTS, BROWSE_MAX_RESULTS]. BROWSE_MIN_RESULTS = the cap before PLAN_C1.

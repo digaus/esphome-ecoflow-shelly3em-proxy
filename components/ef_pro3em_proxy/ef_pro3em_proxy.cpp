@@ -658,6 +658,13 @@ std::string EfPro3emProxy::own_ip_() const {
   return "";
 }
 
+#ifndef USE_EF_RPC_BACKEND
+std::string EfPro3emProxy::wifi_status_ip() const {
+  return ef_pro3em_proxy::wifi_status_ip(this->lan_mode_ == LanMode::DIRECT, this->own_ip_(), this->target_ip_,
+                                         this->target_suspect_);
+}
+#endif
+
 void EfPro3emProxy::dump_config() {
   ESP_LOGCONFIG(TAG, "EcoFlow Pro3EM proxy:");
   ESP_LOGCONFIG(TAG, "  EF model: %s  app: %s", this->ef_model_.c_str(), this->ef_app_.c_str());
@@ -964,14 +971,24 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
     ESP_LOGD(TAG, "  -> WiFi.SetConfig STUBBED (real meter untouched)");
 
   } else if (method == "WiFi.GetStatus") {
+#ifndef USE_EF_RPC_BACKEND
+    // PLAN_C2: lan_mode direct reports the real meter's IP, so the client talks to it directly.
+    std::string ip = this->wifi_status_ip();
+#else
     std::string ip = this->own_ip_();
     if (ip.empty())
       ip = "0.0.0.0";
+#endif
     std::string ssid_field = this->fake_ssid_.empty() ? "null" : (std::string("\"") + this->fake_ssid_ + "\"");
     std::string result = std::string("{\"sta_ip\":\"") + ip + "\",\"status\":\"got ip\",\"ssid\":" + ssid_field +
                          ",\"channel\":11,\"rssi\":-50,\"bssid\":\"00:00:00:00:00:00\",\"sta_ip6\":null}";
     resp = this->local_envelope_(id_tok, result);
+#ifndef USE_EF_RPC_BACKEND
+    ESP_LOGD(TAG, "  -> WiFi.GetStatus answered locally: sta_ip %s (%s)", ip.c_str(),
+             ip == this->target_ip_ ? "real meter" : "fallback");
+#else
     ESP_LOGD(TAG, "  -> WiFi.GetStatus STUBBED (fake 'got ip')");
+#endif
 
 #ifndef USE_EF_RPC_BACKEND
   } else if (this->target_suspect_) {

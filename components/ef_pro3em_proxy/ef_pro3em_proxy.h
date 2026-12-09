@@ -166,6 +166,8 @@ class EfPro3emProxy : public Component {
   // PLAN_C1 (test / maintenance, forward mode): overwrite the persisted last IP of the
   // saved target (must be a dotted IPv4) and write it to flash now; probed at the next boot.
   void set_saved_target_ip(const std::string &ip);
+  // PLAN_C2: sta_ip reported by WiFi.GetStatus (lan_mode direct: the real meter's IP).
+  std::string wifi_status_ip() const;
 #endif
 
   // Separate fields for the web UI (one combined line gets too wide).

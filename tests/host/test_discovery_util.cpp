@@ -150,6 +150,22 @@ int main() {
   CHECK(browse_max_results(0xFFFFFFFFu) == BROWSE_MAX_RESULTS);
   CHECK(BROWSE_MAX_RESULTS <= 255);  // mdns search_init() stores max_results as uint8_t
 
+  // --- wifi_status_ip (PLAN_C2) ---
+  // direct + known, healthy target -> the Shelly's IP
+  CHECK(wifi_status_ip(true, "192.168.3.227", "192.168.3.10", false) == "192.168.3.10");
+  // direct, ESP has no IP -> still the Shelly's IP
+  CHECK(wifi_status_ip(true, "", "192.168.3.10", false) == "192.168.3.10");
+  // direct, target IP answers as another device -> own IP (never point at a foreign host)
+  CHECK(wifi_status_ip(true, "192.168.3.227", "192.168.3.10", true) == "192.168.3.227");
+  // proxy -> own IP, also with a known target
+  CHECK(wifi_status_ip(false, "192.168.3.227", "192.168.3.10", false) == "192.168.3.227");
+  // defensive: direct without target IP -> own IP
+  CHECK(wifi_status_ip(true, "192.168.3.227", "", false) == "192.168.3.227");
+  // nothing usable -> 0.0.0.0 (as before PLAN_C2)
+  CHECK(wifi_status_ip(true, "", "", false) == "0.0.0.0");
+  CHECK(wifi_status_ip(false, "", "192.168.3.10", false) == "0.0.0.0");
+  CHECK(wifi_status_ip(true, "", "192.168.3.10", true) == "0.0.0.0");
+
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;
