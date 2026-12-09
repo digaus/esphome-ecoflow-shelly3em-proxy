@@ -279,6 +279,13 @@ time (e.g. Gen1 polling) still produces about one `em:0` per second. If the
 meter looks offline in the EcoFlow app while the values are constant, set
 `em_notify_interval: 15s` (about the rate of a real meter);
 `em_notify_interval: 1s` restores the old fixed 1 Hz stream.
+**Energy counters are needed for the app's import/export view:** without
+energy counters from the source (no `emdata:0`), the EcoFlow app counted no
+grid import ("Gesamtbezug") or export ("Einspeisung") at all in our test.
+Installation totals split equally onto the phases (`energy` /
+`energy_returned` at the `sensors:` level next to per-phase power) are enough:
+the app distributes the counted energy onto the phases itself, apparently by
+per-phase power (observed behaviour, not documented by EcoFlow).
 The "Cloud MQTT" text sensor shows the connection state. Settings are applied
 live (`Shelly.Reboot` stays ignored). Whether EcoFlow accepts the virtual meter
 is not verified yet. The sub-block configures with every data source; heap was
@@ -415,7 +422,8 @@ behaviour before this version.
 - **Sign:** import from the grid is positive. If your sensor uses the other
   sign, add `filters: - multiply: -1` to it.
 - `energy` must be set for all three phases or none. Without energy sensors,
-  `EMData.GetStatus` answers with an error. A missing `energy_returned` counts as 0.
+  `EMData.GetStatus` answers with an error and the EcoFlow app shows no
+  import/export (see "Cloud MQTT" above). A missing `energy_returned` counts as 0.
 - Only installation-wide energy counters (e.g. grid import/export of a smart
   meter)? With the phase blocks, put `energy` / `energy_returned` at the
   `sensors:` level instead of into the phase blocks; they are split equally
