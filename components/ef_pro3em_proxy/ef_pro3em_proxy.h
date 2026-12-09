@@ -61,6 +61,9 @@
 #include "ble_demand.h"
 #include "heap_guard.h"
 #include "em_cadence.h"
+#ifndef USE_EF_RPC_BACKEND
+#include "fast_discovery.h"  // PLAN_C1 (forward mode only)
+#endif
 #include "shelly_rpc_server.h"  // empty unless USE_EF_LAN_RPC (lan_mode: proxy)
 #ifdef USE_EF_RPC_BACKEND
 #include "rpc_backend.h"
@@ -264,7 +267,13 @@ class EfPro3emProxy : public Component {
   uint8_t close_ble_clients_();    // request close of all current clients; returns how many
 
   // ---- forwarding / stubs ----
+#ifdef USE_EF_RPC_BACKEND
   std::string forward_http_(const std::string &req_json, const std::string &ip);
+#else
+  // connect_timeout_ms > 0 (PLAN_C1 identity probe): non-blocking connect bounded by it;
+  // 0 = the blocking connect every other forward uses (unchanged).
+  std::string forward_http_(const std::string &req_json, const std::string &ip, uint32_t connect_timeout_ms = 0);
+#endif
   // Worker/inline context (never the main loop's BLE path directly): upload the
   // EcoFlow CA bundle to the meter at `ip` and return `req` with ssl_ca rewritten
   // to "user_ca.pem", or to "*" if the upload failed. Returns `req` unchanged if
@@ -286,6 +295,15 @@ class EfPro3emProxy : public Component {
   void publish_select_options_();
 #endif
 #ifndef USE_EF_RPC_BACKEND
+  // ---- PLAN_C1: fast reconnect to the saved / selected target (forward mode) ----
+  void fast_tick_();                                                      // start an attempt, poll its mDNS query
+  void start_probe_();                                                    // Shelly.GetDeviceInfo at saved_ip_ (worker)
+  void on_probe_result_(const std::string &resp, const std::string &ip);  // raw body, not rewritten
+  void start_fast_query_(FastStep step);                                  // SRV (fast_target_) or A (fast_host_)
+  void poll_fast_query_();
+  // A meter was found by the probe or a targeted query: record it; select it if it is
+  // the saved target and nothing is selected; confirm / move the selected target.
+  void adopt_found_(const std::string &instance, const std::string &ip, const std::string &app);
   // ---- PLAN_C1: target IP persistence (forward mode; not compiled into meter builds) ----
   void update_target_ip_(const std::string &ip);  // the selected target answers at another IP
   // Persist the last good IP of the selected target (separate preference, so the
@@ -401,6 +419,12 @@ class EfPro3emProxy : public Component {
   ESPPreferenceObject target_addr_pref_;
   std::string saved_ip_;
   uint32_t browse_cap_{0};  // max_results of the running / last browse
+  FastDiscovery fast_;
+  mdns_search_once_t *fast_search_{nullptr};  // in-flight SRV / A query, nullptr if none
+  std::string fast_host_;                     // SRV target host for the A query
+  std::string fast_target_;                   // instance the running attempt looks for
+  bool target_lost_{false};     // a forward to target_ip_ got no (or a foreign) answer
+  bool target_suspect_{false};  // target_ip_ answered as another device: forward nothing
 #endif
 #ifdef USE_EF_RPC_BACKEND
   RpcBackend *backend_{nullptr};

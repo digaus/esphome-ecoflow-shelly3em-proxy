@@ -32,6 +32,12 @@
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
 #include <lwip/inet.h>
+#ifndef USE_EF_RPC_BACKEND
+// PLAN_C1: bounded connect of the identity probe (same POSIX calls as gen1_http.cpp)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/select.h>
+#endif
 
 namespace esphome::ef_pro3em_proxy {
 
@@ -43,6 +49,13 @@ ESPHOME_LOG_TAG(TAG, "ef_pro3em_proxy");
 // Poll this fast after boot until the first meter is discovered, then back off
 // to rescan_interval_. The first post-boot scan usually comes back empty.
 static constexpr uint32_t STARTUP_SCAN_INTERVAL_MS = 4000;
+#ifndef USE_EF_RPC_BACKEND
+// PLAN_C1: fast reconnect. The probe's connect is bounded (a blocking lwIP connect to an
+// address without a host waits for the SYN retries, CONFIG_LWIP_TCP_SYNMAXRTX=12); the
+// SRV / A queries are answered by one device, so a short listen window is enough.
+static constexpr uint32_t PROBE_CONNECT_TIMEOUT_MS = 2000;
+static constexpr uint32_t FAST_QUERY_MS = 1500;
+#endif
 // Observation-only poll of the real meter's MQTT.GetStatus.
 static constexpr uint32_t MQTT_STATUS_INTERVAL_MS = 60000;
 static constexpr uint32_t MQTT_REBOOT_HOLD_MS = 10000;  // no MQTT poll this long after a forwarded Shelly.Reboot
@@ -112,6 +125,9 @@ struct ForwardJob {
   std::string ip;      // snapshot of target_ip_ at enqueue time
   RpcOrigin origin;    // where the answer must go (passed through unchanged)
   bool ecoflow_ca{false};  // MQTT.SetConfig: install EcoFlow CA + rewrite ssl_ca first
+#ifndef USE_EF_RPC_BACKEND
+  uint32_t connect_timeout_ms{0};  // PLAN_C1: > 0 = bounded connect (identity probe)
+#endif
 };
 struct ForwardResult {
   std::string resp;    // raw forwarded response body ("" on failure)
@@ -303,7 +319,11 @@ void EfPro3emProxy::forward_task_(void *arg) {
     res->ip = job->ip;
     res->origin = std::move(job->origin);
     const std::string req = job->ecoflow_ca ? self->install_ecoflow_ca_(job->req, job->ip) : job->req;
+#ifdef USE_EF_RPC_BACKEND
     res->resp = self->forward_http_(req, job->ip);
+#else
+    res->resp = self->forward_http_(req, job->ip, job->connect_timeout_ms);  // PLAN_C1
+#endif
     delete job;
     if (xQueueSend(self->fwd_resp_q_, &res, portMAX_DELAY) != pdTRUE)
       delete res;
@@ -322,6 +342,33 @@ void EfPro3emProxy::poll_forward_results_() {
     std::string ip = std::move(res->ip);
     RpcOrigin origin = std::move(res->origin);
     delete res;
+#ifndef USE_EF_RPC_BACKEND
+    if (origin.transport == RpcTransport::INTERNAL && origin.internal == InternalKind::PROBE) {
+      this->on_probe_result_(resp, ip);  // PLAN_C1: raw body, never rewritten or routed
+      continue;
+    }
+    // PLAN_C1 (D8): an answer that names another device than the selected target is
+    // never routed, whether it comes from target_ip_ (DHCP gave the address away) or is
+    // still in flight from a previous address. Only one from target_ip_ makes the
+    // target suspect: forward nothing more until the meter is confirmed again.
+    const bool at_target = !ip.empty() && ip == this->target_ip_;
+    if (!resp.empty() && answer_from_other_device(resp, this->real_id_)) {
+      ESP_LOGW(TAG, "%s answered as %s, not as %s; answer dropped%s", ip.c_str(),
+               extract_str_raw(resp, "src").c_str(), this->real_id_.c_str(),
+               at_target ? ", forwarding paused, looking the meter up" : "");
+      resp.clear();
+      if (at_target)
+        this->target_suspect_ = true;
+    }
+    if (at_target) {
+      // PLAN_C1: lost until the target answers again (or mDNS confirms / moves it);
+      // fast_tick_() retries every FastDiscovery::RETRY_MS meanwhile.
+      if (resp.empty())
+        this->target_lost_ = true;
+      else if (!this->target_suspect_)
+        this->target_lost_ = false;
+    }
+#endif
     if (resp.empty()) {
       resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
     } else {
@@ -436,6 +483,10 @@ void EfPro3emProxy::notify_tick_() {
   if (this->lan_mode_ != LanMode::PROXY || !this->rpc_server_started_ || this->ef_id_.empty() ||
       this->notify_pending_ || this->fwd_task_ == nullptr)
     return;
+#ifndef USE_EF_RPC_BACKEND
+  if (this->target_suspect_)
+    return;  // PLAN_C1 (D8): no NotifyStatus poll to a host that answers as another device
+#endif
   const uint32_t now = App.get_loop_component_start_time();
   if (this->notify_backoff_) {
     if (now - this->notify_backoff_start_ < NOTIFY_BACKOFF_MS)
@@ -763,7 +814,17 @@ void EfPro3emProxy::discovery_tick_() {
   // nothing (network / mDNS responder not ready yet), so poll quickly until the
   // first meter shows up, then settle to the configured rescan interval.
   // The query is asynchronous: start it here, collect the results on a later loop.
+#ifndef USE_EF_RPC_BACKEND
+  // PLAN_C1: the fast reconnect (last IP probe, SRV / A query for the saved target) runs
+  // first. One mDNS search at a time: no new browse starts while an attempt runs, and
+  // fast_tick_() starts no attempt while a browse runs.
+  this->fast_tick_();
+#endif
   this->mdns_poll_scan_();
+#ifndef USE_EF_RPC_BACKEND
+  if (this->fast_.busy())
+    return;
+#endif
   uint32_t now = App.get_loop_component_start_time();
   // After a failed mdns_query_async_new, back off STARTUP_SCAN_INTERVAL_MS (also
   // for a pending rescan(), which stays pending) instead of retrying every loop.
@@ -911,6 +972,13 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
     resp = this->local_envelope_(id_tok, result);
     ESP_LOGD(TAG, "  -> WiFi.GetStatus STUBBED (fake 'got ip')");
 
+#ifndef USE_EF_RPC_BACKEND
+  } else if (this->target_suspect_) {
+    // PLAN_C1: target_ip_ answered as another device; nothing goes there until the
+    // meter is confirmed (fast reconnect / browse -> update_target_ip_()).
+    resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
+    ESP_LOGD(TAG, "  -> not forwarded: target IP %s answers as another device", this->target_ip_.c_str());
+#endif
   } else {
     // Forward to the real meter OFF the main loop: enqueue a job and return now.
     // poll_forward_results_() rewrites + delivers the response later. This keeps
@@ -1520,6 +1588,8 @@ bool EfPro3emProxy::select_target(const std::string &instance) {
   this->save_target_pref_(m.instance);
 #ifndef USE_EF_RPC_BACKEND
   this->save_target_ip_pref_(m.instance, m.ip);  // PLAN_C1
+  this->target_lost_ = false;
+  this->target_suspect_ = false;
 #endif
   return true;
 }
@@ -1544,7 +1614,40 @@ std::string EfPro3emProxy::install_ecoflow_ca_(const std::string &req, const std
 // ===========================================================================
 // minimal HTTP POST /rpc over a raw lwIP socket
 // ===========================================================================
+#ifndef USE_EF_RPC_BACKEND
+// PLAN_C1: connect bounded by timeout_ms (non-blocking connect + select), then back to a
+// blocking socket for the unchanged send/recv path. False on refusal, timeout or error.
+static bool connect_bounded(int sock, const struct sockaddr_in &dest, uint32_t timeout_ms) {
+  const int fl = ::fcntl(sock, F_GETFL, 0);
+  if (fl < 0 || ::fcntl(sock, F_SETFL, fl | O_NONBLOCK) < 0)
+    return false;
+  bool ok = false;
+  if (::connect(sock, (const struct sockaddr *) &dest, sizeof(dest)) == 0) {
+    ok = true;
+  } else if (errno == EINPROGRESS) {
+    fd_set wset;
+    FD_ZERO(&wset);
+    FD_SET(sock, &wset);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    // ::select -- inside namespace esphome, plain `select` names the ESPHome select component.
+    if (::select(sock + 1, nullptr, &wset, nullptr, &tv) > 0) {
+      int err = 0;
+      socklen_t len = sizeof(err);
+      ok = ::getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+    }
+  }
+  if (::fcntl(sock, F_SETFL, fl) < 0)
+    ok = false;
+  return ok;
+}
+
+std::string EfPro3emProxy::forward_http_(const std::string &req_json, const std::string &ip,
+                                         uint32_t connect_timeout_ms) {
+#else
 std::string EfPro3emProxy::forward_http_(const std::string &req_json, const std::string &ip) {
+#endif
   if (ip.empty())
     return "";
 
@@ -1566,6 +1669,15 @@ std::string EfPro3emProxy::forward_http_(const std::string &req_json, const std:
   dest.sin_port = htons(80);
   inet_aton(ip.c_str(), &dest.sin_addr);
 
+#ifndef USE_EF_RPC_BACKEND
+  if (connect_timeout_ms > 0) {
+    if (!connect_bounded(sock, dest, connect_timeout_ms)) {
+      ESP_LOGD(TAG, "connect(%s:80) failed or timed out after %u ms", ip.c_str(), (unsigned) connect_timeout_ms);
+      ::close(sock);
+      return "";
+    }
+  } else
+#endif
   if (::connect(sock, (struct sockaddr *) &dest, sizeof(dest)) != 0) {
     ESP_LOGW(TAG, "connect(%s:80) failed", ip.c_str());
     ::close(sock);
@@ -1612,8 +1724,9 @@ bool EfPro3emProxy::mdns_start_scan_() {
   if (this->mdns_search_ != nullptr)
     return false;  // previous query still running -> retry next loop
 #ifndef USE_EF_RPC_BACKEND
-  // PLAN_C1: cap from the free internal heap (20..100); every answer is a heap block chain.
-  this->browse_cap_ = browse_max_results(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  // PLAN_C1: cap from the free internal 8-bit heap (20..100; the pool mDNS allocates from,
+  // without the 32-bit-only IRAM heap); every answer is a heap block chain.
+  this->browse_cap_ = browse_max_results(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   this->mdns_search_ =
       mdns_query_async_new(nullptr, "_shelly", "_tcp", MDNS_TYPE_PTR, 2000, this->browse_cap_, nullptr);
 #else
@@ -1704,7 +1817,7 @@ void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
 #ifndef USE_EF_RPC_BACKEND
     // PLAN_C1: follow the selected target to a new IP (DHCP); select_target() is
     // idempotent for the same instance and would keep the old one.
-    if (instance == this->target_instance_ && ip != this->target_ip_)
+    if (instance == this->target_instance_ && (ip != this->target_ip_ || this->target_suspect_))
       this->update_target_ip_(ip);
 #endif
   }
@@ -1763,6 +1876,168 @@ void EfPro3emProxy::publish_select_options_() {
 
 #ifndef USE_EF_RPC_BACKEND
 // ===========================================================================
+// PLAN_C1: fast reconnect to the saved / selected target (forward mode)
+// ===========================================================================
+// First IPv4 of an mDNS address list as dotted string, "" if none (IPv4 only, limitations 6).
+static std::string first_ipv4(const mdns_ip_addr_t *a) {
+  for (; a != nullptr; a = a->next) {
+    if (a->addr.type == ESP_IPADDR_TYPE_V4) {
+      char ipbuf[16];
+      esp_ip4_addr_t v4 = a->addr.u_addr.ip4;
+      snprintf(ipbuf, sizeof(ipbuf), IPSTR, IP2STR(&v4));
+      return ipbuf;
+    }
+  }
+  return "";
+}
+
+// Runs from discovery_tick_(). Attempts run at boot while the saved target is not
+// selected yet, and while the selected target is lost (its last forward got no answer)
+// or suspect (another device answers at its IP), one per FastDiscovery::RETRY_MS until
+// the flag is cleared (answer from the target, select_target(), update_target_ip_()).
+// The last-IP probe runs once per boot (FastDiscovery).
+void EfPro3emProxy::fast_tick_() {
+  this->poll_fast_query_();
+  const bool boot = !this->saved_target_.empty() && this->target_instance_.empty();
+  if (!boot && !this->target_lost_ && !this->target_suspect_)
+    return;
+  // One mDNS search at a time: a running browse (<= 2 s) would compete with the one
+  // targeted answer for the 16-slot mDNS rx queue and would take the SRV record (the
+  // mDNS parser hands it to the first matching search only). A running search cannot
+  // be cancelled (mdns_query_async_delete() refuses until it ended), so wait for it.
+  if (this->mdns_search_ != nullptr || !esphome::network::is_connected())
+    return;
+  const bool with_probe = boot && !this->saved_ip_.empty() && this->fwd_task_ != nullptr;
+  if (!this->fast_.start(App.get_loop_component_start_time(), with_probe))
+    return;
+  this->fast_target_ = boot ? this->saved_target_ : this->target_instance_;
+  const bool probe = this->fast_.step() == FastStep::PROBE;
+  ESP_LOGD(TAG, "Fast reconnect #%u for %s: %s", (unsigned) this->fast_.attempts(), this->fast_target_.c_str(),
+           probe ? "probing the last IP" : "mDNS SRV query");
+  if (probe)
+    this->start_probe_();
+  else
+    this->start_fast_query_(FastStep::SRV);
+}
+
+void EfPro3emProxy::start_probe_() {
+  RpcOrigin origin;
+  origin.transport = RpcTransport::INTERNAL;
+  origin.internal = InternalKind::PROBE;
+  auto *job = new ForwardJob{"{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"Shelly.GetDeviceInfo\"}", "0",
+                             this->saved_ip_, std::move(origin)};
+  job->connect_timeout_ms = PROBE_CONNECT_TIMEOUT_MS;
+  if (xQueueSend(this->fwd_req_q_, &job, 0) != pdTRUE) {
+    delete job;  // worker busy: skip the probe, ask mDNS
+    this->fast_.probe_done(false);
+    this->start_fast_query_(FastStep::SRV);
+  }
+}
+
+void EfPro3emProxy::on_probe_result_(const std::string &resp, const std::string &ip) {
+  if (this->fast_.step() != FastStep::PROBE)
+    return;  // stale (attempt already over)
+  const std::string &instance = this->fast_target_;
+  const ProbeResult pr = check_device_info(resp, instance);
+  if (pr.verdict == ProbeVerdict::MATCH) {
+    ESP_LOGI(TAG, "Saved target %s answered at its last IP %s", instance.c_str(), ip.c_str());
+    this->fast_.probe_done(true);
+    this->adopt_found_(instance, ip, pr.app);
+    return;
+  }
+  ESP_LOGI(TAG, "Saved target not at its last IP %s (%s); asking mDNS", ip.c_str(),
+           pr.verdict == ProbeVerdict::MISMATCH ? "another device answered" : "no answer");
+  this->fast_.probe_done(false);
+  this->start_fast_query_(FastStep::SRV);
+}
+
+void EfPro3emProxy::start_fast_query_(FastStep step) {
+  if (step == FastStep::SRV) {
+    this->fast_search_ = mdns_query_async_new(this->fast_target_.c_str(), "_shelly", "_tcp", MDNS_TYPE_SRV,
+                                              FAST_QUERY_MS, 1, nullptr);
+  } else {
+    this->fast_search_ =
+        mdns_query_async_new(this->fast_host_.c_str(), nullptr, nullptr, MDNS_TYPE_A, FAST_QUERY_MS, 1, nullptr);
+  }
+  if (this->fast_search_ == nullptr) {
+    ESP_LOGD(TAG, "Fast reconnect: mdns_query_async_new failed; next attempt in %u s",
+             (unsigned) (FastDiscovery::RETRY_MS / 1000));
+    this->fast_.abort();
+  }
+}
+
+void EfPro3emProxy::poll_fast_query_() {
+  if (this->fast_search_ == nullptr)
+    return;
+  mdns_result_t *results = nullptr;
+  if (!mdns_query_async_get_results(this->fast_search_, 0, &results, nullptr))
+    return;  // still running
+  mdns_query_async_delete(this->fast_search_);
+  this->fast_search_ = nullptr;
+  std::string ip;
+  std::string host;
+  for (mdns_result_t *r = results; r != nullptr; r = r->next) {
+    if (ip.empty())
+      ip = first_ipv4(r->addr);
+    if (host.empty() && r->hostname != nullptr)
+      host = r->hostname;
+  }
+  if (results != nullptr)
+    mdns_query_results_free(results);
+  const std::string &instance = this->fast_target_;
+  const FastStep step = this->fast_.step();
+  if (step == FastStep::SRV) {
+    if (this->fast_.srv_done(!ip.empty(), !host.empty()) == FastStep::A) {
+      this->fast_host_ = host;
+      ESP_LOGD(TAG, "Fast reconnect: SRV for %s -> host %s without address; A query", instance.c_str(), host.c_str());
+      this->start_fast_query_(FastStep::A);
+      return;
+    }
+  } else if (step == FastStep::A) {
+    this->fast_.a_done();
+  } else {
+    return;  // stale
+  }
+  if (ip.empty()) {
+    ESP_LOGD(TAG, "Fast reconnect: %s not found via mDNS; next attempt in %u s (browse continues)", instance.c_str(),
+             (unsigned) (FastDiscovery::RETRY_MS / 1000));
+    return;
+  }
+  ESP_LOGI(TAG, "Fast reconnect: %s @ %s (mDNS %s query)", instance.c_str(), ip.c_str(),
+           step == FastStep::SRV ? "SRV" : "A");
+  this->adopt_found_(instance, ip, "");
+}
+
+void EfPro3emProxy::adopt_found_(const std::string &instance, const std::string &ip, const std::string &app) {
+  const std::string mac = mac_from_instance(instance);
+  if (mac.empty() || ip.empty())
+    return;
+  auto it = this->meters_.find(instance);
+  const bool is_new = it == this->meters_.end();
+  DiscoveredMeter m;
+  m.instance = instance;
+  m.ip = ip;
+  m.mac = mac;
+  m.app = !app.empty() ? app : (is_new ? std::string() : it->second.app);
+  this->meters_[instance] = m;
+#ifdef USE_SELECT
+  if (is_new)
+    this->publish_select_options_();
+#endif
+  if (this->target_instance_.empty()) {
+    if (instance != this->saved_target_)
+      return;
+    this->select_target(instance);
+#ifdef USE_SELECT
+    if (this->target_select_ != nullptr)
+      this->target_select_->publish_state(this->target_instance_);
+#endif
+  } else if (instance == this->target_instance_ && (ip != this->target_ip_ || this->target_suspect_)) {
+    this->update_target_ip_(ip);  // moved, or confirmed again at a suspect IP
+  }
+}
+
+// ===========================================================================
 // PLAN_C1: saved target IP (forward mode)
 // ===========================================================================
 void EfPro3emProxy::set_saved_target_ip(const std::string &ip) {
@@ -1777,8 +2052,13 @@ void EfPro3emProxy::set_saved_target_ip(const std::string &ip) {
 }
 
 void EfPro3emProxy::update_target_ip_(const std::string &ip) {
-  ESP_LOGI(TAG, "Target %s moved: %s -> %s", this->target_instance_.c_str(), this->target_ip_.c_str(), ip.c_str());
+  if (ip == this->target_ip_)
+    ESP_LOGI(TAG, "Target %s confirmed at %s; forwarding resumed", this->target_instance_.c_str(), ip.c_str());
+  else
+    ESP_LOGI(TAG, "Target %s moved: %s -> %s", this->target_instance_.c_str(), this->target_ip_.c_str(), ip.c_str());
   this->target_ip_ = ip;
+  this->target_lost_ = false;
+  this->target_suspect_ = false;
   this->mqtt_poll_now_ = true;  // fresh meter MQTT state from the new address
   this->save_target_ip_pref_(this->target_instance_, ip);
 }
