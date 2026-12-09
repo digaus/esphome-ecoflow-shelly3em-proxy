@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 630" width="900" height="630" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#455a64"/>
+    </marker>
+    <marker id="arrg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#90a4ae"/>
+    </marker>
+    <linearGradient id="pcb" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#22507f"/><stop offset="1" stop-color="#173a5e"/>
+    </linearGradient>
+    <linearGradient id="can" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#eceff1"/><stop offset="1" stop-color="#b0bec5"/>
+    </linearGradient>
+    <linearGradient id="bat" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f5f7f8"/><stop offset="1" stop-color="#d5dce1"/>
+    </linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000" flood-opacity="0.15"/>
+    </filter>
+  </defs>
+
+  <rect x="1" y="1" width="898" height="628" rx="18" fill="#fbfcfe" stroke="#e1e6ec"/>
+  <text x="450" y="38" text-anchor="middle" font-size="19" font-weight="700" fill="#1f2933">Forwarding mode — ef_pro3em_proxy</text>
+
+  <!-- Phone -->
+  <g filter="url(#sh)">
+    <rect x="70" y="70" width="96" height="176" rx="18" fill="#263238"/>
+    <rect x="78" y="86" width="80" height="144" rx="8" fill="#e8f5e9"/>
+  </g>
+  <rect x="104" y="76" width="28" height="4" rx="2" fill="#546e7a"/>
+  <rect x="86" y="96" width="64" height="12" rx="3" fill="#43a047"/>
+  <rect x="86" y="116" width="64" height="48" rx="6" fill="#ffffff" stroke="#c8e6c9"/>
+  <text x="118" y="140" text-anchor="middle" font-size="14" font-weight="700" fill="#2e7d32">1.2 kW</text>
+  <text x="118" y="155" text-anchor="middle" font-size="8" fill="#607d8b">grid</text>
+  <rect x="86" y="172" width="30" height="24" rx="4" fill="#ffffff" stroke="#c8e6c9"/>
+  <rect x="120" y="172" width="30" height="24" rx="4" fill="#ffffff" stroke="#c8e6c9"/>
+  <rect x="86" y="204" width="64" height="16" rx="8" fill="#a5d6a7"/>
+  <text x="118" y="270" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">EcoFlow app</text>
+  <text x="118" y="287" text-anchor="middle" font-size="11" fill="#607d8b">onboarding over BLE</text>
+
+  <!-- ESP32 board -->
+  <g filter="url(#sh)">
+    <rect x="330" y="80" width="240" height="130" rx="10" fill="url(#pcb)"/>
+  </g>
+  <g fill="#e0b84a">
+    <rect x="350" y="84" width="6" height="10"/><rect x="366" y="84" width="6" height="10"/><rect x="382" y="84" width="6" height="10"/><rect x="398" y="84" width="6" height="10"/><rect x="414" y="84" width="6" height="10"/><rect x="430" y="84" width="6" height="10"/><rect x="446" y="84" width="6" height="10"/><rect x="462" y="84" width="6" height="10"/><rect x="478" y="84" width="6" height="10"/><rect x="494" y="84" width="6" height="10"/><rect x="510" y="84" width="6" height="10"/><rect x="526" y="84" width="6" height="10"/>
+    <rect x="350" y="196" width="6" height="10"/><rect x="366" y="196" width="6" height="10"/><rect x="382" y="196" width="6" height="10"/><rect x="398" y="196" width="6" height="10"/><rect x="414" y="196" width="6" height="10"/><rect x="430" y="196" width="6" height="10"/><rect x="446" y="196" width="6" height="10"/><rect x="462" y="196" width="6" height="10"/><rect x="478" y="196" width="6" height="10"/><rect x="494" y="196" width="6" height="10"/><rect x="510" y="196" width="6" height="10"/><rect x="526" y="196" width="6" height="10"/>
+  </g>
+  <path d="M352,110 h14 v10 h-10 v10 h10 v10 h-10 v10 h10 v10 h-14" fill="none" stroke="#e0b84a" stroke-width="3"/>
+  <rect x="380" y="104" width="120" height="82" rx="4" fill="url(#can)" stroke="#78909c"/>
+  <text x="440" y="140" text-anchor="middle" font-size="15" font-weight="700" fill="#37474f">ESP32</text>
+  <text x="440" y="157" text-anchor="middle" font-size="9" fill="#546e7a">WROOM-32</text>
+  <rect x="518" y="120" width="16" height="12" rx="2" fill="#263238"/><rect x="518" y="140" width="16" height="12" rx="2" fill="#263238"/>
+  <circle cx="527" cy="168" r="3" fill="#4fc3f7"/>
+  <rect x="566" y="128" width="16" height="34" rx="3" fill="#90a4ae" stroke="#607d8b"/>
+  <text x="450" y="236" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">ESP32 · this component</text>
+  <text x="450" y="253" text-anchor="middle" font-size="11" fill="#1e5a96">advertises as EcoFlowPro3EM-‹MAC›</text>
+  <text x="450" y="268" text-anchor="middle" font-size="11" fill="#607d8b">answers identity · forwards the rest</text>
+
+  <!-- Shelly DIN-rail meter -->
+  <g filter="url(#sh)">
+    <rect x="700" y="66" width="136" height="168" rx="10" fill="#fafafa" stroke="#b0bec5"/>
+  </g>
+  <rect x="700" y="66" width="136" height="30" rx="10" fill="#eceff1"/>
+  <rect x="700" y="204" width="136" height="30" rx="10" fill="#eceff1"/>
+  <g fill="#ffffff" stroke="#90a4ae">
+    <circle cx="718" cy="81" r="7"/><circle cx="742" cy="81" r="7"/><circle cx="766" cy="81" r="7"/><circle cx="790" cy="81" r="7"/><circle cx="814" cy="81" r="7"/>
+    <circle cx="718" cy="219" r="7"/><circle cx="742" cy="219" r="7"/><circle cx="766" cy="219" r="7"/><circle cx="790" cy="219" r="7"/><circle cx="814" cy="219" r="7"/>
+  </g>
+  <g stroke="#90a4ae" stroke-width="2">
+    <line x1="714" y1="81" x2="722" y2="81"/><line x1="738" y1="81" x2="746" y2="81"/><line x1="762" y1="81" x2="770" y2="81"/><line x1="786" y1="81" x2="794" y2="81"/><line x1="810" y1="81" x2="818" y2="81"/>
+    <line x1="714" y1="219" x2="722" y2="219"/><line x1="738" y1="219" x2="746" y2="219"/><line x1="762" y1="219" x2="770" y2="219"/><line x1="786" y1="219" x2="794" y2="219"/><line x1="810" y1="219" x2="818" y2="219"/>
+  </g>
+  <rect x="722" y="110" width="92" height="40" rx="4" fill="#263238"/>
+  <text x="768" y="136" text-anchor="middle" font-size="16" font-weight="700" fill="#80deea">3EM</text>
+  <circle cx="732" cy="170" r="4" fill="#66bb6a"/><circle cx="746" cy="170" r="4" fill="#ffca28"/>
+  <rect x="770" y="164" width="44" height="12" rx="6" fill="#cfd8dc"/>
+  <path d="M736,186 l6,-8 l-2,6 h5 l-6,9 l2,-7 z" fill="#ffa000"/>
+  <text x="768" y="258" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">real Shelly 3EM</text>
+  <text x="768" y="275" text-anchor="middle" font-size="11" fill="#607d8b">Pro3EM · 3EM Gen3 · …</text>
+
+  <!-- Storage -->
+  <g filter="url(#sh)">
+    <rect x="392" y="360" width="116" height="170" rx="16" fill="url(#bat)" stroke="#90a4ae"/>
+  </g>
+  <rect x="420" y="348" width="60" height="16" rx="6" fill="none" stroke="#90a4ae" stroke-width="4"/>
+  <rect x="412" y="384" width="76" height="8" rx="4" fill="#cfd8dc"/>
+  <g fill="#66bb6a"><rect x="440" y="410" width="20" height="16" rx="3"/><rect x="440" y="430" width="20" height="16" rx="3"/><rect x="440" y="450" width="20" height="16" rx="3"/></g>
+  <rect x="440" y="470" width="20" height="16" rx="3" fill="#dfe5e8"/>
+  <text x="450" y="556" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">EcoFlow storage</text>
+  <text x="450" y="573" text-anchor="middle" font-size="11" fill="#607d8b">Stream / Stream Ultra</text>
+
+  <!-- Cloud -->
+  <g filter="url(#sh)">
+    <path d="M712,470 a30,30 0 0 1 4,-59 a40,40 0 0 1 74,-12 a32,32 0 0 1 52,26 a23,23 0 0 1 -6,45 z" fill="#ffffff" stroke="#90a4ae" stroke-width="2"/>
+  </g>
+    <text x="772" y="496" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">EcoFlow cloud</text>
+
+  <!-- Arrows: solid -->
+  <g stroke="#455a64" stroke-width="2.5" fill="none" marker-end="url(#arr)">
+    <line x1="170" y1="150" x2="324" y2="150"/>
+    <line x1="584" y1="145" x2="694" y2="145"/>
+    <line x1="768" y1="282" x2="768" y2="392"/>
+  </g>
+  <line x1="700" y1="462" x2="516" y2="462" stroke="#455a64" stroke-width="2.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <g font-size="12" font-weight="600" fill="#37474f">
+    <rect x="196" y="124" width="104" height="18" rx="9" fill="#ffffff" stroke="#cfd8dc"/>
+    <text x="248" y="137" text-anchor="middle">BLE · onboarding</text>
+    <rect x="602" y="119" width="74" height="18" rx="9" fill="#ffffff" stroke="#cfd8dc"/>
+    <text x="639" y="132" text-anchor="middle">HTTP /rpc</text>
+    <rect x="776" y="326" width="52" height="18" rx="9" fill="#ffffff" stroke="#cfd8dc"/>
+    <text x="802" y="339" text-anchor="middle">MQTT</text>
+  </g>
+
+  <!-- Arrows: dashed (storage LAN access) -->
+  <g stroke="#90a4ae" stroke-width="2.5" fill="none" stroke-dasharray="7 6" marker-end="url(#arrg)">
+    <line x1="420" y1="350" x2="420" y2="290"/>
+    <line x1="508" y1="380" x2="694" y2="222"/>
+  </g>
+  <g font-size="11" font-weight="600" fill="#607d8b">
+    <rect x="270" y="309" width="140" height="18" rx="9" fill="#ffffff" stroke="#e1e6ec"/>
+    <text x="340" y="322" text-anchor="middle">LAN · lan_mode: proxy</text>
+    <rect x="560" y="300" width="144" height="18" rx="9" fill="#ffffff" stroke="#e1e6ec"/>
+    <text x="632" y="313" text-anchor="middle">LAN · lan_mode: direct</text>
+  </g>
+
+  <text x="40" y="612" font-size="11" fill="#78909c">— data path      - - - storage LAN access, depends on lan_mode (not verified with a storage yet)</text>
+</svg>

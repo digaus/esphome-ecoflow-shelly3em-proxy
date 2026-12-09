@@ -35,40 +35,7 @@ EcoFlow-branded meter.
 
 ## How it works
 
-```mermaid
-flowchart TB
-    app(["📱 EcoFlow app"])
-    storage(["🔋 EcoFlow storage"])
-    cloud(["☁️ EcoFlow cloud"])
-
-    subgraph esp ["🔌 ESP32 · ef_pro3em_proxy"]
-        direction LR
-        ident["🪪 EcoFlow identity<br/>EcoFlowPro3EM-‹MAC›"]
-        fwd["🔁 RPC forwarder<br/>id rewritten · updates blocked"]
-        ident --> fwd
-    end
-
-    shelly["⚡ real Shelly 3EM<br/>Pro3EM · 3EM Gen3 · …"]
-
-    app -->|"BLE · onboarding"| ident
-    fwd -->|"HTTP /rpc"| shelly
-    shelly -->|"MQTT"| cloud
-    cloud <--> storage
-    storage -.->|"LAN · lan_mode: direct"| shelly
-    storage -.->|"LAN · lan_mode: proxy"| esp
-
-    classDef ext fill:#f4f6f8,stroke:#9aa5b1,color:#1f2933
-    classDef core fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
-    classDef meter fill:#fff3e0,stroke:#fb8c00,color:#663c00
-    class app,storage,cloud ext
-    class ident,fwd core
-    class shelly meter
-    style esp fill:#f5faff,stroke:#1e88e5,stroke-width:2px,color:#0d47a1
-    linkStyle 5,6 stroke:#9aa5b1,stroke-dasharray:5 5
-```
-
-Dotted arrows: the storage's LAN access, which depends on `lan_mode` and is not
-verified with an EcoFlow storage yet.
+![Forwarding mode: the EcoFlow app onboards the ESP over BLE, the ESP forwards RPC to the real Shelly 3EM over HTTP, the Shelly reports to the EcoFlow cloud over MQTT; dashed: the storage's LAN access per lan_mode](images/how-it-works-forward.svg)
 
 This section describes the forwarding mode. The virtual meter answers all
 RPCs from its own values instead and is described in
@@ -354,41 +321,10 @@ EcoFlow app (BLE) and LAN clients (HTTP/WebSocket, `lan_mode: proxy`) from its
 own `em:0` / `emdata:0` values. BLE is on demand here too (BLE switch, see above). No mDNS discovery, no target select, no
 forwarding.
 
-```mermaid
-flowchart TB
-    ha(["🏠 Home Assistant /<br/>ESPHome sensors"])
-    gen1(["⚡ Shelly 3EM Gen1"])
-    app(["📱 EcoFlow app"])
-    cloud(["☁️ EcoFlow cloud"])
-    storage(["🔋 EcoFlow storage"])
+![Virtual meter: Home Assistant / ESPHome sensors or a Shelly 3EM Gen1 feed the ESP, which is the meter; the EcoFlow app onboards it over BLE and it reports to the EcoFlow cloud over MQTT; dashed: LAN access with lan_mode: proxy](images/how-it-works-virtual.svg)
 
-    subgraph esp ["🔌 ESP32 · ef_pro3em_meter"]
-        direction LR
-        source["📥 data source<br/>sensors: · shelly_gen1:"]
-        model["🧮 virtual Pro3EM<br/>em:0 · emdata:0"]
-        source --> model
-    end
-
-    ha -->|"sensor values"| source
-    gen1 -->|"HTTP GET /status"| source
-    app -->|"BLE · onboarding"| model
-    model -->|"MQTT · mqtt_client:"| cloud
-    cloud <--> storage
-    storage -.->|"LAN · lan_mode: proxy"| model
-
-    classDef ext fill:#f4f6f8,stroke:#9aa5b1,color:#1f2933
-    classDef core fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
-    classDef src fill:#e8f5e9,stroke:#43a047,color:#1b5e20
-    class app,storage,cloud ext
-    class source,model core
-    class ha,gen1 src
-    style esp fill:#f5faff,stroke:#1e88e5,stroke-width:2px,color:#0d47a1
-    linkStyle 6 stroke:#9aa5b1,stroke-dasharray:5 5
-```
-
-Dotted arrow: LAN access by the storage, not verified yet. Verified with the
-real EcoFlow cloud: onboarding, live values and import/export counting (see
-*Status* below).
+Verified with the real EcoFlow cloud: onboarding, live values and import/export
+counting (see *Status* below).
 
 **Status:** preview. Data sources: ESPHome / Home Assistant sensors
 (`sensors:`) and Shelly 3EM **Gen1** over HTTP (`shelly_gen1:`), see below.
@@ -668,6 +604,7 @@ ef-pro3em-meter-ha.yaml       virtual meter fed by Home Assistant sensors
 tests/host/                   host-side unit tests (plain C++, no framework)
 tests/fake_gen1/              stdlib fake Shelly 3EM Gen1 for tests
 tests/tools/                  fake MQTT broker for device tests (stdlib Python)
+images/                       README diagrams (SVG)
 ```
 
 ## Roadmap / Enhancement ideas
