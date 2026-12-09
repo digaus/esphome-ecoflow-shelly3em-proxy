@@ -11,6 +11,10 @@
 
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
+#ifdef USE_EF_METER_MDNS
+#include <mdns.h>
+#include "esphome/core/application.h"
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -104,7 +108,67 @@ void EfPro3emMeter::loop() {
     }
     this->logged_state_ = st;
   }
+#ifdef USE_EF_METER_MDNS
+  this->announce_tick_();
+#endif
 }
+
+#ifdef USE_EF_METER_MDNS
+// PLAN_C1 Task 6: register the EcoFlow identity as _shelly._tcp and _http._tcp next to
+// ESPHome's own services (host name and ESPHome services unchanged). Only after
+// App.is_setup_complete(): ESPHome's mdns component calls mdns_init() in its setup()
+// (AFTER_CONNECTION), and loop() of this component already runs before that. Only
+// mdns_service_add() is called: it returns ESP_ERR_INVALID_STATE while mDNS is not
+// initialised, whereas other mdns_* calls (e.g. mdns_service_exists_with_instance())
+// take the service semaphore unconditionally, which is NULL before mdns_init().
+// mdns_service_add() adds the service synchronously under the mDNS service lock (no
+// wait on the mDNS task in mDNS 1.15.0, mdns_responder.c:848-882); errors return at once.
+void EfPro3emMeter::announce_tick_() {
+  if (this->announce_finished_ || !App.is_setup_complete() || this->proxy_ == nullptr ||
+      this->proxy_->ef_id().empty())
+    return;
+  const uint32_t now = millis();
+  if (this->announce_tried_ && now - this->announce_last_try_ < ANNOUNCE_RETRY_MS)
+    return;
+  this->announce_tried_ = true;
+  this->announce_last_try_ = now;
+  const AnnounceSpec spec =
+      build_announce(this->proxy_->ef_id(), this->announce_app_, this->announce_ver_, this->announce_port_);
+  if (!announce_valid(spec)) {
+    ESP_LOGE(TAG, "mDNS announce: invalid record set for %s; not announced", spec.instance.c_str());
+    this->announce_finished_ = true;  // configuration problem: do not retry
+    return;
+  }
+  std::vector<mdns_txt_item_t> txt;
+  for (const auto &kv : spec.txt)
+    txt.push_back(mdns_txt_item_t{kv.first.c_str(), kv.second.c_str()});
+  for (size_t i = 0; i < ANNOUNCE_SERVICE_COUNT; i++) {
+    if (this->announce_svc_done_[i])
+      continue;  // registered in an earlier try
+    const char *svc = ANNOUNCE_SERVICES[i];
+    const esp_err_t err = mdns_service_add(spec.instance.c_str(), svc, "_tcp", spec.port, txt.data(), txt.size());
+    if (err == ESP_OK) {
+      this->announce_svc_done_[i] = true;
+      continue;
+    }
+    if (err == ESP_ERR_INVALID_STATE)
+      return;  // mDNS not running (yet): retry, no limit (returns at once)
+    this->announce_failures_++;
+    if (this->announce_failures_ >= ANNOUNCE_MAX_FAILURES) {
+      ESP_LOGE(TAG, "mDNS announce %s.%s._tcp failed: %s; giving up after %u errors", spec.instance.c_str(), svc,
+               esp_err_to_name(err), (unsigned) this->announce_failures_);
+      this->announce_finished_ = true;
+    } else {
+      ESP_LOGW(TAG, "mDNS announce %s.%s._tcp failed: %s; retrying in %u s", spec.instance.c_str(), svc,
+               esp_err_to_name(err), (unsigned) (ANNOUNCE_RETRY_MS / 1000));
+    }
+    return;
+  }
+  this->announce_finished_ = true;
+  ESP_LOGI(TAG, "mDNS: announcing %s as _shelly._tcp and _http._tcp on port %u (gen=2 app=%s ver=%s)",
+           spec.instance.c_str(), (unsigned) spec.port, this->announce_app_.c_str(), this->announce_ver_.c_str());
+}
+#endif
 
 void EfPro3emMeter::dump_config() {
   ESP_LOGCONFIG(TAG, "EcoFlow virtual meter:");
@@ -123,6 +187,10 @@ void EfPro3emMeter::dump_config() {
                 this->mqtt_link_ != nullptr ? "yes" : "no (MQTT.GetStatus reports connected:false)");
   ESP_LOGCONFIG(TAG, "  script slot: %s%s", this->script_.exists ? "exists" : "empty",
                 this->script_.running ? ", running" : "");
+#ifdef USE_EF_METER_MDNS
+  ESP_LOGCONFIG(TAG, "  mDNS announce: _shelly._tcp + _http._tcp, port %u (%s)", (unsigned) this->announce_port_,
+                this->announce_svc_done_[ANNOUNCE_SERVICE_COUNT - 1] ? "registered" : "pending");
+#endif
 }
 
 std::string EfPro3emMeter::identity_mac() {

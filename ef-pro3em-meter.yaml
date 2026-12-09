@@ -73,6 +73,7 @@ ef_pro3em_meter:
   # frequency: 50.0                # Hz, used when a source has no frequency
   # stale_timeout: 15s             # no valid sample this long -> stale
   # on_stale: zero                 # zero: power/current/pf -> 0 | hold: keep last values
+  # mdns_announce: false          # true: announce as _shelly._tcp / _http._tcp (Home Assistant may then offer it as a Shelly device)
   # Connects to the broker the EcoFlow app stores via MQTT.SetConfig (EcoFlow
   # cloud). Without this block MQTT.GetStatus always reports connected:false.
   mqtt_client:

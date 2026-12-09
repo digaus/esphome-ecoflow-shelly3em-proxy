@@ -58,6 +58,7 @@ CONF_MQTT_CLIENT = "mqtt_client"
 CONF_ALLOW_INSECURE_TLS = "allow_insecure_tls"
 CONF_EM_NOTIFY_INTERVAL = "em_notify_interval"
 CONF_NOTIFY_INTERVAL = "notify_interval"
+CONF_MDNS_ANNOUNCE = "mdns_announce"
 MqttClientLink = ef_pro3em_meter_ns.class_("MqttClientLink", cg.Component)
 
 # ESP MQTT client to the EcoFlow cloud (PLAN_B4). Broker, credentials and topics
@@ -199,6 +200,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Exclusive(CONF_SHELLY_GEN1, "source"): GEN1_SCHEMA,
             cv.Exclusive(CONF_SENSORS, "source"): SENSORS_SCHEMA,
             cv.Optional(CONF_MQTT_CLIENT): MQTT_CLIENT_SCHEMA,
+            # PLAN_C1 Task 6: announce the EcoFlow identity via mDNS (_shelly._tcp and
+            # _http._tcp). Off by default: Home Assistant's Shelly integration may
+            # discover the ESP as a Shelly device.
+            cv.Optional(CONF_MDNS_ANNOUNCE, default=False): cv.boolean,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _check_gen1_interval,
@@ -222,6 +227,14 @@ def _final_validate(config):
             "ef_pro3em_meter: ef_pro3em_proxy 'lan_mode' is not 'proxy', so the "
             "virtual meter answers over BLE only (no HTTP/WebSocket RPC)."
         )
+    if config[CONF_MDNS_ANNOUNCE]:
+        if proxy.get("lan_mode") != "proxy":
+            raise cv.Invalid(
+                "ef_pro3em_meter: mdns_announce needs ef_pro3em_proxy 'lan_mode: proxy' "
+                "(the announced port must serve the Shelly RPC)."
+            )
+        if (full.get("mdns") or {}).get("disabled", False):
+            raise cv.Invalid("ef_pro3em_meter: mdns_announce needs mDNS ('mdns: disabled: false').")
     ws_min = proxy.get(CONF_NOTIFY_INTERVAL)
     # Only with a WebSocket (lan_mode proxy); BLE-only builds ignore it (B5 review cycle 1 NB3).
     if (
@@ -263,6 +276,14 @@ async def to_code(config):
     proxy_conf = CORE.config["ef_pro3em_proxy"]
     cg.add(proxy.set_notify_interval(proxy_conf[CONF_NOTIFY_INTERVAL] if CONF_NOTIFY_INTERVAL in proxy_conf else 0))
 
+    if config[CONF_MDNS_ANNOUNCE]:
+        # Only with the option: builds without it stay size-identical (PLAN_C1 Task 6).
+        cg.add_define("USE_EF_METER_MDNS")
+        cg.add(
+            var.set_mdns_announce(
+                proxy_conf["ef_app"], proxy_conf["ef_ver"], proxy_conf["rpc_port"]
+            )
+        )
     if CONF_IDENTITY_MAC in config:
         cg.add(var.set_identity_mac(config[CONF_IDENTITY_MAC]))
     cg.add(var.set_nominal_voltage(config[CONF_NOMINAL_VOLTAGE]))

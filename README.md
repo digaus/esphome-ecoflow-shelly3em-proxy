@@ -346,6 +346,7 @@ for the same MQTT client id.
 | `frequency` | `50.0` | Hz, used when the source has no frequency (allowed: 45 – 65) |
 | `stale_timeout` | `15s` | no valid sample for this long → stale (allowed: 5s – 24h) |
 | `on_stale` | `zero` | `zero`: power, apparent power, current and power factor go to 0 (voltage/frequency kept); `hold`: keep the last values. Energy counters are always held. Before the first sample the meter reports 0 W |
+| `mdns_announce` | `false` | `true`: announce the EcoFlow identity (`ecoflowpro3em-<mac>`) via mDNS as `_shelly._tcp` and `_http._tcp` on the Shelly RPC port (needs `lan_mode: proxy`). Off by default: Home Assistant's Shelly integration may discover the ESP and offer it as a Shelly device. Whether EcoFlow devices use mDNS is unknown. |
 
 Behaviour differences to the forwarding proxy:
 - `WiFi.GetStatus` / `WiFi.Scan` report the ESP's real WiFi (no scan: only the connected AP).

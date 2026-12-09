@@ -14,6 +14,9 @@
 #include "meter_rpc_util.h"
 #include "mqtt_link.h"
 #include "script_emu.h"
+#ifdef USE_EF_METER_MDNS
+#include "mdns_announce.h"  // PLAN_C1 Task 6
+#endif
 
 #include <functional>
 #include <string>
@@ -45,6 +48,14 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   void set_on_stale(StalePolicy p) { this->on_stale_ = p; }
   void set_source(EmSource *s) { this->source_ = s; }        // PLAN_B2 / PLAN_B3
   void set_mqtt_link(MqttLink *l) { this->mqtt_link_ = l; }  // PLAN_B4
+#ifdef USE_EF_METER_MDNS
+  // PLAN_C1 Task 6 (mdns_announce: true): TXT app / ver and the Shelly RPC port.
+  void set_mdns_announce(const std::string &app, const std::string &ver, uint16_t port) {
+    this->announce_app_ = app;
+    this->announce_ver_ = ver;
+    this->announce_port_ = port;
+  }
+#endif
 
   // ---- ef_pro3em_proxy::RpcBackend ----
   bool handle_rpc(const ef_pro3em_proxy::RpcCall &call, std::string *resp) override;
@@ -153,6 +164,19 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   MqttConfig mqtt_{};
   ScriptSlot script_{};
   ESPPreferenceObject script_pref_;
+
+#ifdef USE_EF_METER_MDNS
+  // PLAN_C1 Task 6: announce _shelly._tcp / _http._tcp once setup is complete (mDNS runs).
+  void announce_tick_();
+  std::string announce_app_;
+  std::string announce_ver_;
+  uint16_t announce_port_{80};
+  bool announce_svc_done_[ANNOUNCE_SERVICE_COUNT]{};  // per service in ANNOUNCE_SERVICES
+  bool announce_finished_{false};  // all registered, or given up
+  uint8_t announce_failures_{0};   // errors other than ESP_ERR_INVALID_STATE
+  uint32_t announce_last_try_{0};
+  bool announce_tried_{false};
+#endif
 };
 
 }  // namespace esphome::ef_pro3em_meter
