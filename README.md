@@ -287,8 +287,10 @@ Installation totals split equally onto the phases (`energy` /
 the app distributes the counted energy onto the phases itself, apparently by
 per-phase power (observed behaviour, not documented by EcoFlow).
 The "Cloud MQTT" text sensor shows the connection state. Settings are applied
-live (`Shelly.Reboot` stays ignored). Whether EcoFlow accepts the virtual meter
-is not verified yet. The sub-block configures with every data source; heap was
+live (`Shelly.Reboot` stays ignored). Verified on 2026-12-09 with the real
+EcoFlow cloud: onboarding, live values and import/export counting in the app
+(phase mode, Home Assistant sources). Battery control on the virtual values is
+not verified yet. The sub-block configures with every data source; heap was
 measured with the test feed. Only `ef-pro3em-meter.yaml` has it: add the same
 `mqtt_client:` lines to the `ef_pro3em_meter:` block of
 `ef-pro3em-meter-gen1.yaml` / `-ha.yaml`, and the "Cloud MQTT" text sensor to
