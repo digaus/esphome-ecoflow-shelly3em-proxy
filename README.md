@@ -35,17 +35,7 @@ EcoFlow-branded meter.
 
 ## How it works
 
-```
- EcoFlow app  ──BLE (Shelly mOS RPC)──▶  ESP32 (this component)  ──HTTP /rpc──▶  real Shelly 3EM
- EcoFlow (LAN) ──HTTP/WS /rpc──────────▶  real Shelly 3EM  (default lan_mode: direct, untested)
- EcoFlow (LAN) ──HTTP/WS /rpc──────────▶  ESP32 :80  (opt-in, lan_mode: proxy)
-                                           │
-                                           ├─ advertises as EcoFlowPro3EM-<MAC>
-                                           ├─ answers Shelly.GetDeviceInfo locally (spoofed EFPEM identity)
-                                           ├─ stubs WiFi.SetConfig locally
-                                           ├─ answers WiFi.GetStatus locally (direct: real meter's IP, proxy: ESP's IP)
-                                           └─ forwards everything else to the real meter, rewriting its id back to the EF id
-```
+![Forwarding mode: the EcoFlow app onboards the ESP over BLE, the ESP forwards RPC to the real Shelly 3EM over HTTP, the Shelly reports to the EcoFlow cloud over MQTT; dashed: the storage's LAN access per lan_mode](images/how-it-works-forward.svg)
 
 This section describes the forwarding mode. The virtual meter answers all
 RPCs from its own values instead and is described in
@@ -331,6 +321,11 @@ EcoFlow app (BLE) and LAN clients (HTTP/WebSocket, `lan_mode: proxy`) from its
 own `em:0` / `emdata:0` values. BLE is on demand here too (BLE switch, see above). No mDNS discovery, no target select, no
 forwarding.
 
+![Virtual meter: Home Assistant / ESPHome sensors or a Shelly 3EM Gen1 feed the ESP, which is the meter; the EcoFlow app onboards it over BLE and it reports to the EcoFlow cloud over MQTT; dashed: LAN access with lan_mode: proxy](images/how-it-works-virtual.svg)
+
+Verified with the real EcoFlow cloud: onboarding, live values and import/export
+counting (see *Status* below).
+
 **Status:** preview. Data sources: ESPHome / Home Assistant sensors
 (`sensors:`) and Shelly 3EM **Gen1** over HTTP (`shelly_gen1:`), see below.
 The example `ef-pro3em-meter.yaml` feeds a fixed test sample from a lambda
@@ -609,6 +604,7 @@ ef-pro3em-meter-ha.yaml       virtual meter fed by Home Assistant sensors
 tests/host/                   host-side unit tests (plain C++, no framework)
 tests/fake_gen1/              stdlib fake Shelly 3EM Gen1 for tests
 tests/tools/                  fake MQTT broker for device tests (stdlib Python)
+images/                       README diagrams (SVG)
 ```
 
 ## Roadmap / Enhancement ideas
