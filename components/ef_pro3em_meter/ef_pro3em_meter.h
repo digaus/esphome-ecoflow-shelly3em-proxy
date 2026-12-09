@@ -176,6 +176,7 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   uint8_t announce_failures_{0};   // errors other than ESP_ERR_INVALID_STATE
   uint32_t announce_last_try_{0};
   bool announce_tried_{false};
+  bool announce_mdns_down_{false};  // last try got ESP_ERR_INVALID_STATE (mDNS not running)
 #endif
 };
 

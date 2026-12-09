@@ -151,8 +151,15 @@ void EfPro3emMeter::announce_tick_() {
       this->announce_svc_done_[i] = true;
       continue;
     }
-    if (err == ESP_ERR_INVALID_STATE)
-      return;  // mDNS not running (yet): retry, no limit (returns at once)
+    if (err == ESP_ERR_INVALID_STATE) {
+      // mDNS not running (yet): retry, no limit (returns at once). Logged once, so a
+      // dead mDNS (mdns_init() failed) is not silent (code review cycle 1 Tasks 5-6 NB2).
+      if (!this->announce_mdns_down_)
+        ESP_LOGD(TAG, "mDNS announce: mDNS not running; retrying every %u s", (unsigned) (ANNOUNCE_RETRY_MS / 1000));
+      this->announce_mdns_down_ = true;
+      return;
+    }
+    this->announce_mdns_down_ = false;
     this->announce_failures_++;
     if (this->announce_failures_ >= ANNOUNCE_MAX_FAILURES) {
       ESP_LOGE(TAG, "mDNS announce %s.%s._tcp failed: %s; giving up after %u errors", spec.instance.c_str(), svc,
@@ -165,6 +172,7 @@ void EfPro3emMeter::announce_tick_() {
     return;
   }
   this->announce_finished_ = true;
+  this->announce_mdns_down_ = false;
   ESP_LOGI(TAG, "mDNS: announcing %s as _shelly._tcp and _http._tcp on port %u (gen=2 app=%s ver=%s)",
            spec.instance.c_str(), (unsigned) spec.port, this->announce_app_.c_str(), this->announce_ver_.c_str());
 }
@@ -188,8 +196,17 @@ void EfPro3emMeter::dump_config() {
   ESP_LOGCONFIG(TAG, "  script slot: %s%s", this->script_.exists ? "exists" : "empty",
                 this->script_.running ? ", running" : "");
 #ifdef USE_EF_METER_MDNS
+  // Code review cycle 1 Tasks 5-6 NB2: registered only if every service is; failed after
+  // the give-up path (also partial); otherwise pending, with the cause if mDNS is down.
+  bool all_done = true;
+  for (size_t i = 0; i < ANNOUNCE_SERVICE_COUNT; i++)
+    all_done = all_done && this->announce_svc_done_[i];
+  const char *status = all_done                    ? "registered"
+                       : this->announce_finished_  ? "failed"
+                       : this->announce_mdns_down_ ? "pending (mDNS not running)"
+                                                   : "pending";
   ESP_LOGCONFIG(TAG, "  mDNS announce: _shelly._tcp + _http._tcp, port %u (%s)", (unsigned) this->announce_port_,
-                this->announce_svc_done_[ANNOUNCE_SERVICE_COUNT - 1] ? "registered" : "pending");
+                status);
 #endif
 }
 

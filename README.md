@@ -38,8 +38,9 @@ touched.
   meter's id and MAC; then it asks mDNS for exactly that meter. The full scan
   (up to 100 answers, depending on free memory) fills the select list. When
   mDNS reports a new address for the meter, the proxy follows it; if another
-  device answers at the meter's old address, the proxy forwards nothing until
-  it has found the meter again.
+  Shelly device answers at the meter's old address (its answer names a
+  different device id), the proxy forwards nothing until it has found the
+  meter again.
 - The selected target is **persisted to flash**, so after a reboot the proxy
   re-advertises the same EcoFlow identity the app already onboarded.
 - The blocking HTTP forward runs in a dedicated **FreeRTOS worker task** so BLE
