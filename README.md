@@ -35,11 +35,20 @@ EcoFlow-branded meter.
 
 ## How it works
 
+**Forwarding proxy** (`ef_pro3em_proxy`) — details below, plus
+[Usage](#usage), [Configuration options](#configuration-options-ef_pro3em_proxy)
+and [LAN RPC interface](#lan-rpc-interface-opt-in-lan_mode-proxy):
+
 ![Forwarding mode: the EcoFlow app onboards the ESP over BLE, the ESP forwards RPC to the real Shelly 3EM over HTTP, the Shelly reports to the EcoFlow cloud over MQTT; dashed: the storage's LAN access per lan_mode](images/how-it-works-forward.svg)
 
-This section describes the forwarding mode. The virtual meter answers all
-RPCs from its own values instead and is described in
-[Virtual meter](#virtual-meter-ef_pro3em_meter-preview).
+**Virtual meter** (`ef_pro3em_meter`) — see [Virtual meter](#virtual-meter-ef_pro3em_meter-preview)
+with the data sources [ESPHome / Home Assistant sensors](#data-source-esphome--home-assistant-sensors-sensors)
+and [Shelly 3EM Gen1](#data-source-shelly-3em-gen1-shelly_gen1):
+
+![Virtual meter: Home Assistant / ESPHome sensors or a Shelly 3EM Gen1 feed the ESP, which is the meter; the EcoFlow app onboards it over BLE and it reports to the EcoFlow cloud over MQTT; dashed: LAN access with lan_mode: proxy](images/how-it-works-virtual.svg)
+
+The points below describe the forwarding mode; the virtual meter answers all
+RPCs from its own values instead.
 
 - The impersonated EcoFlow identity is **derived from the chosen meter's own
   MAC**: it advertises as `EcoFlowPro3EM-<MAC>`.
