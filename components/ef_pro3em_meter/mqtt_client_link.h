@@ -101,7 +101,8 @@ class MqttClientLink : public Component, public MqttLink {
   static void mqtt_event_(void *arg, esp_event_base_t base, int32_t event_id, void *event_data);
   // main loop
   bool post_tx_(TxItem *it);  // false (item deleted) if the queue is full
-  void publish_(const std::string &topic, std::string payload, uint8_t qos, bool retain);
+  // false if not queued (MQTT down, or tx queue full: item dropped); most callers ignore it
+  bool publish_(const std::string &topic, std::string payload, uint8_t qos, bool retain);
   void post_subscribe_();
   void apply_now_(bool keep_failures);
   void reconcile_(uint32_t now);

@@ -365,9 +365,9 @@ void MqttClientLink::post_subscribe_() {
     this->sub_pending_ = false;
 }
 
-void MqttClientLink::publish_(const std::string &topic, std::string payload, uint8_t qos, bool retain) {
+bool MqttClientLink::publish_(const std::string &topic, std::string payload, uint8_t qos, bool retain) {
   if (!this->up_)
-    return;  // a real meter drops notifications while MQTT is down (capture)
+    return false;  // a real meter drops notifications while MQTT is down (capture)
   auto *it = new TxItem();
   it->kind = TxKind::PUBLISH;
   it->gen = this->gen_;
@@ -375,7 +375,7 @@ void MqttClientLink::publish_(const std::string &topic, std::string payload, uin
   it->payload = std::move(payload);
   it->qos = qos;
   it->retain = retain;
-  this->post_tx_(it);
+  return this->post_tx_(it);  // false: tx queue full, item dropped (counted in dropped_)
 }
 
 // ===========================================================================
@@ -399,7 +399,10 @@ void MqttClientLink::em_tick_(uint32_t now) {
   EmOut e{};
   uint32_t fp = 0;
   bool due = false;
-  if (notify && !quiet) {  // no fingerprint work without a session or while BLE quiets em (review NB5)
+  // No fingerprint work without a session, while BLE quiets em (review NB5) or inside the
+  // min gap, where nothing is due for any values (B5 code review cycle 1 NB2); a pending
+  // NotifyFullStatus needs fp (it marks the cadence).
+  if (notify && !quiet && (this->full_status_pending_ || !this->em_cadence_.gap_open(now))) {
     e = this->meter_->current_em();
     fp = em_fingerprint(e);
     due = this->em_cadence_.due(now, fp, this->em_min_cadence_ms_);
@@ -409,11 +412,12 @@ void MqttClientLink::em_tick_(uint32_t now) {
     // Pre-existing (PLAN_B4 Task 5b, unchanged by decision 5): a heap-skipped
     // NotifyFullStatus is not retried; mark_skipped() below forces an em:0 after the gap.
     this->full_status_pending_ = false;  // once per session
-    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block())) {
-      this->publish_(this->topics_.events,
-                     notify_full_status_frame(this->meter_->device_id(), this->topics_.events_dst,
-                                              format_ts(this->unix_ms_()), this->meter_->shelly_status_result()),
-                     1, false);
+    // B5 code review cycle 1 NB1: a frame dropped on a full tx queue counts as skipped.
+    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block()) &&
+        this->publish_(this->topics_.events,
+                       notify_full_status_frame(this->meter_->device_id(), this->topics_.events_dst,
+                                                format_ts(this->unix_ms_()), this->meter_->shelly_status_result()),
+                       1, false)) {
       this->em_cadence_.mark_sent(now, fp);  // NotifyFullStatus carries em:0 (same loop, same values)
       this->note_em_frame_(now);
     } else {
@@ -448,10 +452,15 @@ void MqttClientLink::em_tick_(uint32_t now) {
 bool MqttClientLink::em_quiet_() { return this->proxy_ != nullptr && this->proxy_->em_quiet(); }
 
 void MqttClientLink::publish_em_(uint32_t now, const EmOut &e, uint32_t fp) {
-  this->publish_(this->topics_.events,
-                 notify_status_frame(this->meter_->device_id(), this->topics_.events_dst, format_ts(this->unix_ms_()),
-                                     "em:0", em_notify_json(e)),
-                 1, false);
+  if (!this->publish_(this->topics_.events,
+                      notify_status_frame(this->meter_->device_id(), this->topics_.events_dst,
+                                          format_ts(this->unix_ms_()), "em:0", em_notify_json(e)),
+                      1, false)) {
+    // B5 code review cycle 1 NB1: not queued (tx queue full) -> retried after the min gap,
+    // also without a change (a drop after hand-over stays R3).
+    this->em_cadence_.mark_skipped(now);
+    return;
+  }
   this->em_cadence_.mark_sent(now, fp);
   this->note_em_frame_(now);
 }

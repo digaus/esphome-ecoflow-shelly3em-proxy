@@ -83,6 +83,21 @@ int main() {
     CHECK(!c.due(1000, A, 0));  // gap elapsed and latched, nothing changed
     CHECK(c.due(100, B, 0));    // 2^32 + 100 ms later: a change is due at once
   }
+  // --- gap_open (review cycle 1 NB2): true exactly when due() is false for any fp ---
+  {
+    EmCadence c;
+    CHECK(!c.gap_open(0));  // nothing sent yet
+    c.mark_sent(1000, A);
+    CHECK(c.gap_open(1999));
+    CHECK(!c.due(1999, B, 1));
+    CHECK(!c.gap_open(2000));
+    CHECK(!c.gap_open(1500));  // latched like due(): a wrapped millis() cannot re-open it
+    CHECK(c.due(1500, B, 0));
+    c.mark_skipped(3000);
+    CHECK(c.gap_open(3999));
+    CHECK(!c.gap_open(4000));
+    CHECK(c.due(4000, A, 0));  // skipped: due without a change
+  }
 
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");

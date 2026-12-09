@@ -21,14 +21,21 @@ class EmCadence {
   // fp: fingerprint of the values that would be sent now. min_cadence_ms: send at least
   // this often without a change; 0 = off (only on change).
   bool due(uint32_t now, uint32_t fp, uint32_t min_cadence_ms) {
-    if (this->attempted_ && !this->gap_done_) {
-      if (now - this->last_ms_ < MIN_GAP_MS)
-        return false;
-      this->gap_done_ = true;  // latched: a millis() wrap after a long silence cannot re-close it
-    }
+    if (this->gap_open(now))
+      return false;
     if (!this->has_ref_ || fp != this->last_fp_)
       return true;
     return min_cadence_ms != 0 && now - this->last_ms_ >= min_cadence_ms;
+  }
+  // True while MIN_GAP_MS since the last send/skip has not passed: due() is false for any
+  // fp, so callers may skip computing the fingerprint (code review cycle 1 NB2).
+  bool gap_open(uint32_t now) {
+    if (this->attempted_ && !this->gap_done_) {
+      if (now - this->last_ms_ < MIN_GAP_MS)
+        return true;
+      this->gap_done_ = true;  // latched: a millis() wrap after a long silence cannot re-close it
+    }
+    return false;
   }
   // A frame carrying values with fingerprint fp was handed to the transport.
   void mark_sent(uint32_t now, uint32_t fp) {

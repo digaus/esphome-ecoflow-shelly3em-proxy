@@ -223,7 +223,12 @@ def _final_validate(config):
             "virtual meter answers over BLE only (no HTTP/WebSocket RPC)."
         )
     ws_min = proxy.get(CONF_NOTIFY_INTERVAL)
-    if ws_min is not None and not 1000 <= ws_min.total_milliseconds <= 300000:
+    # Only with a WebSocket (lan_mode proxy); BLE-only builds ignore it (B5 review cycle 1 NB3).
+    if (
+        proxy.get("lan_mode") == "proxy"
+        and ws_min is not None
+        and not 1000 <= ws_min.total_milliseconds <= 300000
+    ):
         raise cv.Invalid(
             "ef_pro3em_meter: with the virtual meter, ef_pro3em_proxy 'notify_interval' is the "
             "minimum cadence of the WebSocket NotifyStatus (sent on change otherwise); "

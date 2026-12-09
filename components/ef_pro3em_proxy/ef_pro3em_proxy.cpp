@@ -481,8 +481,10 @@ void EfPro3emProxy::virtual_notify_tick_() {
   // PLAN_B5 (Human decisions 2026-12-09): a frame when the em:0 values changed since the
   // last frame, when a client identified itself (drain_inbound_), or at least every
   // notify_interval_ if set (0 = off); never sooner than EmCadence::MIN_GAP_MS.
-  const uint32_t fp = quiet ? 0 : this->backend_->em_change_token();
-  const bool due = !quiet && this->ws_em_cadence_.due(now, fp, this->notify_interval_);
+  // No fingerprint inside the min gap: nothing is due there (B5 code review cycle 1 NB2).
+  const bool idle = quiet || this->ws_em_cadence_.gap_open(now);
+  const uint32_t fp = idle ? 0 : this->backend_->em_change_token();
+  const bool due = !idle && this->ws_em_cadence_.due(now, fp, this->notify_interval_);
   // PLAN_B4 Task 5b: the ~2 KB Shelly.GetStatus frame aborted the device on a full heap
   // (gate run 2026-12-08 11:13: rpc_shelly_status_ -> result_envelope -> operator new).
   const bool skip = due && !this->notify_heap_guard_.allow(largest_internal_block());
@@ -591,8 +593,19 @@ void EfPro3emProxy::dump_config() {
   ESP_LOGCONFIG(TAG, "  backend: %s", this->backend_ != nullptr ? this->backend_->backend_name() : "forward");
 #endif
 #ifdef USE_EF_LAN_RPC
-  if (this->lan_mode_ == LanMode::PROXY)
+  if (this->lan_mode_ == LanMode::PROXY) {
     ESP_LOGCONFIG(TAG, "  Shelly RPC port: %u  web_server port: %u", this->rpc_port_, this->web_port_);
+#ifdef USE_EF_RPC_BACKEND
+    if (this->backend_ != nullptr) {  // PLAN_B5 code review cycle 1 Info 4
+      if (this->notify_interval_ == 0)
+        ESP_LOGCONFIG(TAG, "  WS NotifyStatus: on change (min gap %u ms); notify_interval: off",
+                      (unsigned) EmCadence::MIN_GAP_MS);
+      else
+        ESP_LOGCONFIG(TAG, "  WS NotifyStatus: on change (min gap %u ms), at least every %u ms (notify_interval)",
+                      (unsigned) EmCadence::MIN_GAP_MS, (unsigned) this->notify_interval_);
+    }
+#endif
+  }
 #endif
 }
 

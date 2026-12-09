@@ -44,11 +44,15 @@ static PhaseOut ph(float p, float s, float i, float f, float pf, float v) {
 // PLAN_B5: simulates MqttClientLink::em_tick_() with a 16 ms loop. Session up at t0
 // (NotifyFullStatus pending, carries the placeholder em:0), first sample at t0 + first_ms,
 // values(rel_ms) from then on. Counts the em:0 NotifyStatus frames (not the full status).
+// queued(rel_ms), if set, returns false when publish_() could not queue the frame (tx queue
+// full); such a frame is not counted and marks the cadence skipped (review cycle 1 NB1).
+// The fingerprint is skipped inside the min gap unless the full status is pending (NB2).
 struct EmSim {
   int em = 0;
   uint32_t first_rel = 0, min_gap = UINT32_MAX, max_gap = 0;
 };
-static EmSim sim_em(uint32_t t0, uint32_t dur_ms, uint32_t min_cadence, uint32_t first_ms, EmOut (*values)(uint32_t)) {
+static EmSim sim_em(uint32_t t0, uint32_t dur_ms, uint32_t min_cadence, uint32_t first_ms, EmOut (*values)(uint32_t),
+                    bool (*queued)(uint32_t) = nullptr) {
   EmSim r;
   esphome::ef_pro3em_proxy::EmCadence c;
   bool full = true, have_last = false;
@@ -56,10 +60,19 @@ static EmSim sim_em(uint32_t t0, uint32_t dur_ms, uint32_t min_cadence, uint32_t
   for (uint32_t rel = 0; rel <= dur_ms; rel += 16) {
     const uint32_t now = t0 + rel;  // wraps when t0 is close to UINT32_MAX
     const bool valid = rel >= first_ms;
-    const EmOut e = valid ? values(rel) : stale_zero(EmOut{}, DeriveOpts{});
-    const uint32_t fp = em_fingerprint(e);
-    const EmAction a = em_action(true, valid, false, full, c.due(now, fp, min_cadence));
-    if (a == EmAction::FULL_STATUS) {
+    uint32_t fp = 0;
+    bool due = false;
+    if (full || !c.gap_open(now)) {
+      const EmOut e = valid ? values(rel) : stale_zero(EmOut{}, DeriveOpts{});
+      fp = em_fingerprint(e);
+      due = c.due(now, fp, min_cadence);
+    }
+    const EmAction a = em_action(true, valid, false, full, due);
+    const bool ok = a == EmAction::NONE || queued == nullptr || queued(rel);
+    if (a != EmAction::NONE && !ok) {
+      full = full && a != EmAction::FULL_STATUS;
+      c.mark_skipped(now);
+    } else if (a == EmAction::FULL_STATUS) {
       full = false;
       c.mark_sent(now, fp);
     } else if (a == EmAction::EM) {
@@ -95,6 +108,7 @@ static EmOut em_ramp(uint32_t rel) {  // a new power value every 100 ms
 static EmOut em_stale_at_30s(uint32_t rel) {
   return rel < 30000 ? em_const(rel) : stale_zero(em_const(rel), DeriveOpts{});
 }
+static bool queue_full_until_3s(uint32_t rel) { return rel >= 3000; }
 
 int main() {
   const std::string SRC = "shelly3em63g3-8cbfea9a1b90";
@@ -381,6 +395,11 @@ int main() {
     // stale at 30 s with on_stale zero: one frame for the first sample, one for the stale view
     r = sim_em(1000, 60000, 0, 200, em_stale_at_30s);
     CHECK(r.em == 2);
+    // tx queue full for the first 3 s (NotifyFullStatus and the first em:0 dropped): the
+    // drop counts as skipped, so the constant values still go out once, >= 1 s after a drop
+    r = sim_em(1000, 60000, 0, 200, em_const, queue_full_until_3s);
+    CHECK(r.em == 1);
+    CHECK(r.first_rel >= 3000 && r.first_rel < 4016);
     // millis() wraps 30 s into the run: same result as without the wrap
     r = sim_em(0xFFFFFFFFu - 30000u, 60000, 0, 200, em_ramp);
     CHECK(r.em >= 58 && r.em <= 60);
