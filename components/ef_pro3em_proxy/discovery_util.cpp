@@ -19,6 +19,9 @@ std::optional<uint32_t> parse_ipv4(const std::string &s) {
         return std::nullopt;
       i++;
     }
+    // No leading zero in a multi-digit field: lwIP's inet_aton() reads it as octal.
+    if (i + 1 < s.size() && s[i] == '0' && s[i + 1] >= '0' && s[i + 1] <= '9')
+      return std::nullopt;
     uint32_t v = 0;
     size_t digits = 0;
     while (i < s.size() && s[i] >= '0' && s[i] <= '9' && digits < 4) {

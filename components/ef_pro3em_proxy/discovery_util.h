@@ -13,7 +13,8 @@ namespace esphome::ef_pro3em_proxy {
 // inline code in process_mdns_results_() before PLAN_C1 (no hex check).
 std::string mac_from_instance(const std::string &instance);
 
-// Strict dotted-quad IPv4: four decimal fields 0-255, 1-3 digits each, nothing else.
+// Strict dotted-quad IPv4: four decimal fields 0-255, 1-3 digits each, no leading zero
+// (inet_aton() would read it as octal), nothing else.
 // Returns the address as a.b.c.d -> (a << 24) | (b << 16) | (c << 8) | d.
 std::optional<uint32_t> parse_ipv4(const std::string &s);
 
