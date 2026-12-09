@@ -646,7 +646,8 @@ void EfPro3emProxy::on_mqtt_status_result_(const std::string &resp) {
   this->meter_mqtt_ = std::move(s);
 }
 
-// First assigned IP of this node (same lookup WiFi.GetStatus always used), "" if none.
+// First assigned IP of this node, "" if none. WiFi.GetStatus reports it in proxy mode (and in
+// direct mode only while the target is suspect, PLAN_C2); also used for the proxy-mode IP rewrite.
 std::string EfPro3emProxy::own_ip_() const {
   for (auto &a : esphome::network::get_ip_addresses()) {
     if (a.is_set()) {
@@ -985,7 +986,9 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
     resp = this->local_envelope_(id_tok, result);
 #ifndef USE_EF_RPC_BACKEND
     ESP_LOGD(TAG, "  -> WiFi.GetStatus answered locally: sta_ip %s (%s)", ip.c_str(),
-             ip == this->target_ip_ ? "real meter" : "fallback");
+             this->lan_mode_ == LanMode::PROXY ? "this ESP, proxy mode"
+             : ip == this->target_ip_          ? "real meter"
+                                               : "this ESP, target IP answers as another device");
 #else
     ESP_LOGD(TAG, "  -> WiFi.GetStatus STUBBED (fake 'got ip')");
 #endif
