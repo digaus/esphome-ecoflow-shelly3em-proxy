@@ -1,7 +1,9 @@
 #include "em_model.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace esphome::ef_pro3em_meter {
 
@@ -156,6 +158,43 @@ std::string emdata_notify_json(const EmDataOut &d) {
   s += '}';
   s[0] = '{';
   return s;
+}
+
+double em_quantize(double v, int decimals) {
+  static const double SCALE[4] = {1.0, 10.0, 100.0, 1000.0};
+  if (!std::isfinite(v))
+    return NAN;
+  const int d = decimals < 0 ? 0 : (decimals > 3 ? 3 : decimals);
+  const double q = std::nearbyint(v * SCALE[d]);
+  return q == 0.0 ? 0.0 : q;  // -0 -> +0
+}
+
+// One FNV-1a step per byte of the quantized value's bit pattern.
+static uint32_t fnv_add(uint32_t h, double q) {
+  uint64_t bits = 0x7FF8000000000001ull;  // one pattern for every non-finite value ("null")
+  if (!std::isnan(q))
+    std::memcpy(&bits, &q, sizeof(bits));
+  for (int i = 0; i < 8; i++) {
+    h ^= static_cast<uint8_t>(bits >> (8 * i));
+    h *= 16777619u;
+  }
+  return h;
+}
+
+uint32_t em_fingerprint(const EmOut &e) {
+  uint32_t h = 2166136261u;
+  for (const PhaseOut &p : e.ph) {  // decimals as in em_notify_json() / em_status_json()
+    h = fnv_add(h, em_quantize(p.act_power, 1));
+    h = fnv_add(h, em_quantize(p.aprt_power, 1));
+    h = fnv_add(h, em_quantize(p.current, 3));
+    h = fnv_add(h, em_quantize(p.freq, 1));
+    h = fnv_add(h, em_quantize(p.pf, 2));
+    h = fnv_add(h, em_quantize(p.voltage, 1));
+  }
+  h = fnv_add(h, em_quantize(e.total_act_power, 3));
+  h = fnv_add(h, em_quantize(e.total_aprt_power, 3));
+  h = fnv_add(h, em_quantize(e.total_current, 3));
+  return h;
 }
 
 }  // namespace esphome::ef_pro3em_meter

@@ -4,6 +4,7 @@
 // Key sets, key order and decimals follow a real Shelly 3EM Gen3 capture
 // (docs/research/capture/capture.jsonl, NotifyFullStatus 15:10:53).
 #include <cmath>
+#include <cstdint>
 #include <string>
 
 namespace esphome::ef_pro3em_meter {
@@ -70,5 +71,16 @@ std::string emdata_status_json(const EmDataOut &d);
 std::string em_notify_json(const EmOut &e);
 // NotifyStatus "emdata:0": 8 keys, no "id", 2 decimals (capture 15:11:00.638).
 std::string emdata_notify_json(const EmDataOut &d);
+
+// ---- PLAN_B5: em:0 change detection without building the JSON ----
+// v rounded to `decimals` (clamped to 0..3) exactly as fmt_num() prints it: round half
+// to even on the exact product (a float times 10^d is exact in double). -0 -> 0
+// (fmt_num never prints "-0.0"); non-finite -> NAN (fmt_num prints "null").
+double em_quantize(double v, int decimals);
+// FNV-1a (32 bit) over the 21 numeric em:0 values, quantized with the decimals of
+// em_notify_json() / em_status_json() (both use the same decimals). Equal JSON -> equal
+// fingerprint; different JSON -> different fingerprint except for a hash collision
+// (~2^-32 per change). All non-finite values hash alike (all print "null").
+uint32_t em_fingerprint(const EmOut &e);
 
 }  // namespace esphome::ef_pro3em_meter

@@ -1,6 +1,7 @@
 // Host-side tests for ef_pro3em_meter/em_model. Build + run: see the plan's V1.
 #include "em_model.h"
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -315,6 +316,101 @@ int main() {
     CHECK(fmt_num(3.4e38, 3) != "null");
     CHECK(fmt_num(-3.4e38, 3) != "null");
     CHECK(fmt_num(-3.4e38, 3).size() == 44);
+  }
+
+  // --- PLAN_B5: em_quantize() agrees with fmt_num(): equal text <=> equal quantized value ---
+  {
+    auto agree = [](float a, float b, int d) {
+      return (fmt_num(a, d) == fmt_num(b, d)) == (em_quantize(a, d) == em_quantize(b, d));
+    };
+    static const float SEEDS[] = {0.0f,   0.05f,   0.125f,  0.25f,   0.0625f, 1.0f,     230.0f,
+                                  229.95f, -0.04f, -0.05f,  49.95f,  1234.5f, -800.0f,  0.333f,
+                                  2.675f, 1e6f,    -0.0625f, 0.0005f, -0.0005f, 123456.7f};
+    int bad = 0;
+    for (int d = 1; d <= 3; d++) {
+      for (float s : SEEDS) {
+        float a = std::nextafterf(s, -INFINITY);
+        for (int k = 0; k < 4000; k++) {  // walks across the seed (ties included) ulp by ulp
+          const float b = std::nextafterf(a, INFINITY);
+          if (!agree(a, b, d))
+            bad++;
+          a = b;
+        }
+      }
+    }
+    uint32_t x = 12345;  // deterministic LCG: random pairs over many magnitudes
+    for (long i = 0; i < 200000; i++) {
+      x = x * 1664525u + 1013904223u;
+      const float a = static_cast<float>(static_cast<int32_t>(x)) / static_cast<float>(1u << ((x >> 27) % 24));
+      x = x * 1664525u + 1013904223u;
+      const float b =
+          a + static_cast<float>(static_cast<int>(x % 2001) - 1000) * 1e-4f * (1.0f + std::fabs(a) * 1e-3f);
+      if (!agree(a, b, 1 + static_cast<int>((x >> 30) % 3)))
+        bad++;
+    }
+    CHECK(bad == 0);
+    CHECK(fmt_num(0.125, 2) == "0.12");  // tie: half to even on the exact binary value ...
+    CHECK(em_quantize(0.125, 2) == 12.0);  // ... and em_quantize() does the same
+    CHECK(em_quantize(-0.04, 1) == em_quantize(0.0, 1));  // fmt_num prints "0.0" for both
+    CHECK(std::isnan(em_quantize(NAN, 1)));
+    CHECK(std::isnan(em_quantize(INFINITY, 3)));
+  }
+
+  // --- PLAN_B5: em_fingerprint() follows the em:0 JSON ---
+  {
+    SampleIn s;
+    s.ph[0].power = 500.0f;
+    s.ph[0].voltage = 231.0f;
+    s.ph[1].power = -200.0f;
+    s.ph[2].power = 0.0f;
+    const EmOut base = derive_em(s, DeriveOpts{});
+    CHECK(em_fingerprint(base) == em_fingerprint(base));
+    // below the printed resolution: same JSON, same fingerprint
+    EmOut n = base;
+    n.ph[0].voltage += 0.01f;
+    CHECK(em_notify_json(n) == em_notify_json(base));
+    CHECK(em_fingerprint(n) == em_fingerprint(base));
+    // each of the 21 numeric values moved by two units of its last printed decimal:
+    // both JSON forms (22-key MQTT, 24-key LAN) and the fingerprint change
+    auto field = [](EmOut &e, int i) -> float & {
+      if (i < 18) {
+        PhaseOut &p = e.ph[i / 6];
+        switch (i % 6) {
+          case 0: return p.act_power;
+          case 1: return p.aprt_power;
+          case 2: return p.current;
+          case 3: return p.freq;
+          case 4: return p.pf;
+          default: return p.voltage;
+        }
+      }
+      if (i == 18)
+        return e.total_act_power;
+      if (i == 19)
+        return e.total_aprt_power;
+      return e.total_current;
+    };
+    static const float STEP[6] = {0.2f, 0.2f, 0.002f, 0.2f, 0.02f, 0.2f};  // act, aprt, current, freq, pf, voltage
+    for (int i = 0; i < 21; i++) {
+      EmOut c = base;
+      field(c, i) += (i < 18) ? STEP[i % 6] : 0.002f;
+      CHECK(em_notify_json(c) != em_notify_json(base));
+      CHECK(em_status_json(c) != em_status_json(base));
+      CHECK(em_fingerprint(c) != em_fingerprint(base));
+    }
+    // stale view (on_stale zero) differs from the live values
+    CHECK(em_fingerprint(stale_zero(base, DeriveOpts{})) != em_fingerprint(base));
+    // every non-finite value prints "null": one fingerprint
+    EmOut a = base, b = base;
+    a.ph[1].voltage = NAN;
+    b.ph[1].voltage = INFINITY;
+    CHECK(em_fingerprint(a) == em_fingerprint(b));
+    // -0 and 0 print the same
+    a = base;
+    b = base;
+    a.ph[2].act_power = -0.0f;
+    b.ph[2].act_power = 0.0f;
+    CHECK(em_fingerprint(a) == em_fingerprint(b));
   }
 
   if (g_fail == 0)
