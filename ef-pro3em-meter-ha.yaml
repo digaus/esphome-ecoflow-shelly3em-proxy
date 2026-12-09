@@ -1,0 +1,152 @@
+# Virtual EcoFlow meter fed by Home Assistant: the ESP itself is the Shelly
+# Pro3EM the EcoFlow app onboards (BLE) and talks to (HTTP/WebSocket RPC on the
+# LAN). The values come from existing Home Assistant sensors (any meter HA
+# knows: P1 reader, inverter, other smart meter, ...) through the native API.
+#
+# Replace the three entity ids below with your own (HA: Settings -> Entities).
+# If you only have ONE total-power sensor, use the `total_power` variant shown
+# in the comment of the `sensors:` block instead.
+substitutions:
+  power_l1_entity: sensor.replace_me_power_l1
+  power_l2_entity: sensor.replace_me_power_l2
+  power_l3_entity: sensor.replace_me_power_l3
+
+esphome:
+  name: ecoflow-meter-ha
+  friendly_name: EcoFlow Virtual Meter (HA)
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+# Required here: the sensor values arrive over the Home Assistant API. When
+# Home Assistant disconnects, the meter reports "stale" as soon as ESPHome
+# notices it: at once on a clean close, up to ~150 s on a silent network loss.
+api:
+ota:
+  - platform: esphome
+
+# No baked-in WiFi credentials: the node boots into an AP + captive portal.
+wifi:
+  # Light modem sleep raised the ping from ~19 ms to ~200 ms in a measurement.
+  power_save_mode: none
+  ap:
+    ssid: "EcoFlow-Meter Setup"
+
+captive_portal:
+
+# Port 80 belongs to the Shelly RPC server (lan_mode: proxy), so the web UI
+# moves to 8080.
+web_server:
+  version: 3
+  port: 8080
+
+# Required by ef_pro3em_proxy (not used by the virtual meter itself).
+mdns:
+
+# Real time for Shelly.GetStatus sys.time / sys.unixtime and NotifyStatus ts.
+time:
+  - platform: sntp
+    id: sntp_time
+
+esp32_ble:
+esp32_ble_server:
+  manufacturer: "Allterco"
+  model: "Pro3EM"
+
+external_components:
+  - source: github://digaus/esphome-ecoflow-shelly3em-proxy
+    components: [ef_pro3em_proxy, ef_pro3em_meter]
+
+ef_pro3em_proxy:
+  id: ef_proxy
+  lan_mode: proxy
+  # BLE runs only when switched on (EcoFlow uses it for onboarding) and turns
+  # itself off after ble_timeout without a connected client. Set
+  # `ble_mode: always` for the old behaviour (BLE always on).
+  # ble_mode: on_demand
+  # ble_timeout: 10min             # 0s = never
+  # ble_onboarding_auto_off: true  # BLE off once the cloud finished onboarding (cloud MQTT only)
+  # ble_onboarding_timeout: 5s     # delay after onboarding before BLE goes off
+
+# Home Assistant sensors. unit_of_measurement is REQUIRED for power and energy
+# (W or kW, Wh or kWh): HA does not send units, and the meter converts with it.
+# Sign convention: import (grid -> house) positive. If your sensor is the other
+# way round, add `filters: - multiply: -1`.
+sensor:
+  - platform: homeassistant
+    id: ha_power_l1
+    entity_id: ${power_l1_entity}
+    unit_of_measurement: W
+  - platform: homeassistant
+    id: ha_power_l2
+    entity_id: ${power_l2_entity}
+    unit_of_measurement: W
+  - platform: homeassistant
+    id: ha_power_l3
+    entity_id: ${power_l3_entity}
+    unit_of_measurement: W
+
+# Presence of this block turns the proxy into a virtual meter. Do NOT add
+# `select: - platform: ef_pro3em_proxy` (rejected by config validation).
+ef_pro3em_meter:
+  id: virt_meter
+  # stale_timeout: 15s   # no valid sample this long -> stale
+  # on_stale: zero       # zero: power/current/pf -> 0 | hold: keep last values
+  sensors:
+    phase_a:
+      power: ha_power_l1
+      # voltage: ha_voltage_l1          # V
+      # current: ha_current_l1          # A or mA
+      # power_factor: ha_pf_l1          # 0..1 (no unit) or %
+      # frequency: ha_frequency         # Hz
+      # energy: ha_energy_l1            # Wh or kWh, imported (all three phases or none)
+      # energy_returned: ha_energy_ret_l1  # Wh or kWh, exported
+    phase_b:
+      power: ha_power_l2
+    phase_c:
+      power: ha_power_l3
+    # energy: ha_energy_import          # optional: installation total counters (Wh/kWh), split equally; not with per-phase energy
+    # update_interval: 1s  # re-publish period; a power change publishes after 100 ms
+    #
+    # Single total-power sensor instead (split equally onto a/b/c; `total_split: phase_a` = all on phase a):
+    # total_power: ha_power_total
+    # total_split: equal               # equal | phase_a
+    # voltage: ha_voltage                # optional, used for all phases
+    # frequency: ha_frequency            # optional
+    # energy: ha_energy_import           # optional, Wh or kWh
+    # energy_returned: ha_energy_export  # optional, Wh or kWh
+
+# Turn BLE on before onboarding in the EcoFlow app (off after boot).
+switch:
+  - platform: ef_pro3em_proxy
+    ef_pro3em_proxy_id: ef_proxy
+    name: "BLE"
+
+text_sensor:
+  - platform: template
+    name: "Status"
+    id: meter_status
+    update_interval: 5s
+    lambda: |-
+      return id(ef_proxy).status_short();
+  - platform: template
+    name: "Source"
+    id: meter_source
+    update_interval: 5s
+    lambda: |-
+      return std::string(id(virt_meter).source_state());
+  - platform: template
+    name: "MQTT Config"
+    id: meter_mqtt_config
+    update_interval: 5s
+    lambda: |-
+      return std::string(id(virt_meter).mqtt_configured() ? "stored" : "none");
+
+button:
+  - platform: restart
+    name: "Restart"
