@@ -64,7 +64,13 @@ been verified against a real device yet — reports welcome.
 ## Requirements
 
 - An **ESP32** board (tested on a generic `esp32dev` / ESP-IDF framework).
-- A real Shelly `Pro3EM` or `3EM Gen3` on the same LAN, reachable by mDNS.
+- A data source for the meter values, one of:
+  - **Forwarding (`ef_pro3em_proxy`):** a real Shelly 3EM meter with `/rpc`
+    (see *Supported meters*) on the same LAN, reachable by mDNS.
+  - **Virtual meter (`ef_pro3em_meter`):** Home Assistant / ESPHome sensors,
+    or a Shelly 3EM **Gen1** reachable over HTTP. No real Pro3EM / 3EM Gen3
+    needed. For the import/export view in the EcoFlow app the source must
+    also provide energy counters (see *Virtual meter*).
 - ESPHome (the component targets the Bluedroid `esp32_ble_server` stack —
   **no Arduino, no NimBLE**).
 
