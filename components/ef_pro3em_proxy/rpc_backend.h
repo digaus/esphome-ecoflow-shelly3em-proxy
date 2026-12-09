@@ -45,6 +45,9 @@ class RpcBackend {
   virtual bool cloud_server_set() const { return false; }
   // The cloud MQTT session is up.
   virtual bool cloud_connected() const { return false; }
+  // A cloud MQTT client is built in (mqtt_client:), whatever its stored config: the auto-off
+  // can act at all (Task 10 review NB2, setup / dump_config lines only).
+  virtual bool cloud_link_built() const { return false; }
 };
 
 }  // namespace esphome::ef_pro3em_proxy

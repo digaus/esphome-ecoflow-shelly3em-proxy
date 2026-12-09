@@ -52,6 +52,17 @@ static constexpr uint32_t BLE_PAUSED_CLOSE_RETRY_MS = 1000;
 // PLAN_B4 Task 5b: delay between a RESTART decision and App.safe_reboot(), so the
 // web_server / API answer to the switch-on and the WARN line still go out.
 static constexpr uint32_t BLE_RESTART_DELAY_MS = 1000;
+
+#ifdef USE_EF_RPC_BACKEND
+// PLAN_B4 Task 10 review NB5: the onboarding delay as "5 s", or "1500 ms" when not whole seconds
+// (the validator accepts ms values).
+static void fmt_onboarding_delay(char *buf, size_t n, uint32_t ms) {
+  if (ms % 1000 == 0)
+    std::snprintf(buf, n, "%u s", (unsigned) (ms / 1000));
+  else
+    std::snprintf(buf, n, "%u ms", (unsigned) ms);
+}
+#endif
 // "Switch BLE on after this restart" flag (Task 5b; Task 5e adds "keep BLE off"). RTC_NOINIT memory survives a
 // software restart (esp_restart) but not a power loss, and needs no flash write.
 // Checksummed like ESPHome's own RTC records (mqtt_client.cpp session fingerprint),
@@ -135,9 +146,13 @@ void EfPro3emProxy::setup() {
     ESP_LOGI(TAG, "BLE on demand: off until switched on (auto-off after %u s without a client, 0 = never)",
              (unsigned) (this->ble_timeout_ / 1000));
 #ifdef USE_EF_RPC_BACKEND
-    if (this->backend_ != nullptr && this->ble_demand_.onboarding_timeout() != BleDemand::ONBOARDING_OFF)
-      ESP_LOGI(TAG, "BLE on demand: off %u s after onboarding (cloud Script.Start via MQTT or 30 s after the cloud connected)",
-               (unsigned) (this->ble_demand_.onboarding_timeout() / 1000));
+    if (this->backend_ != nullptr && this->backend_->cloud_link_built() &&
+        this->ble_demand_.onboarding_timeout() != BleDemand::ONBOARDING_OFF) {
+      char d[16];
+      fmt_onboarding_delay(d, sizeof(d), this->ble_demand_.onboarding_timeout());
+      ESP_LOGI(TAG, "BLE on demand: off %s after onboarding (cloud Script.Start via MQTT or 30 s after the cloud connected)",
+               d);
+    }
 #endif
   }
   // PLAN_B4 Task 5b: the previous boot restarted for memory -> BLE on as if switched
@@ -546,9 +561,12 @@ void EfPro3emProxy::dump_config() {
   if (this->backend_ != nullptr) {  // PLAN_B4 Task 10
     if (this->ble_demand_.onboarding_timeout() == BleDemand::ONBOARDING_OFF) {
       ESP_LOGCONFIG(TAG, "  BLE off after onboarding: disabled");
+    } else if (!this->backend_->cloud_link_built()) {
+      ESP_LOGCONFIG(TAG, "  BLE off after onboarding: no effect (no mqtt_client:)");
     } else {
-      ESP_LOGCONFIG(TAG, "  BLE off after onboarding: %u s after the trigger%s",
-                    (unsigned) (this->ble_demand_.onboarding_timeout() / 1000),
+      char d[16];
+      fmt_onboarding_delay(d, sizeof(d), this->ble_demand_.onboarding_timeout());
+      ESP_LOGCONFIG(TAG, "  BLE off after onboarding: %s after the trigger%s", d,
                     this->ble_mode_ == BleMode::ON_DEMAND ? "" : " (no effect: ble_mode always)");
     }
   }
@@ -764,11 +782,18 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
     // Virtual meter: the whole answer is built synchronously, nothing is forwarded.
     std::string resp = this->dispatch_sync(req_json);
     // PLAN_B4 Task 10: (1) of the onboarding auto-off: an accepted MQTT.SetConfig over BLE that leaves a
-    // broker stored. The same request over HTTP / WS / MQTT does not count.
-    if (origin.transport == RpcTransport::BLE && rpc_accepted(req_json, resp, "mqtt.setconfig") &&
-        this->backend_->cloud_server_set()) {
-      this->ble_demand_.note_onboarding_config();
-      ESP_LOGD(TAG, "  -> cloud broker stored over BLE (BLE turns off after the cloud's Script.Start)");
+    // broker stored. The same request over HTTP / WS / MQTT does not count. One that leaves no broker
+    // cancels a running onboarding auto-off (review NB1).
+    if (origin.transport == RpcTransport::BLE && rpc_accepted(req_json, resp, "mqtt.setconfig")) {
+      if (this->backend_->cloud_server_set()) {
+        this->ble_demand_.note_onboarding_config();
+        const bool acts = this->ble_mode_ == BleMode::ON_DEMAND &&
+                          this->ble_demand_.onboarding_timeout() != BleDemand::ONBOARDING_OFF;
+        ESP_LOGD(TAG, "  -> cloud broker stored over BLE%s", acts ? " (BLE turns off after the cloud's Script.Start)" : "");
+      } else if (this->ble_demand_.onboarding_config()) {
+        this->ble_demand_.cancel_onboarding();
+        ESP_LOGD(TAG, "  -> cloud broker removed over BLE (onboarding auto-off cancelled)");
+      }
     }
     this->route_response_(origin, std::move(resp));
     return;
@@ -868,16 +893,16 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
 }
 
 #ifdef USE_EF_RPC_BACKEND
-// Virtual meter: complete Shelly response for one request frame. Main loop only,
-// synchronous, no BLE / FreeRTOS calls and no forwarding, so it serves BLE, HTTP
-// and WS via dispatch_() and RPC received over MQTT (PLAN_B4: dispatch_sync ->
-// inject_dst(resp, src) -> publish to <src>/rpc). Base method names are matched
-// case-insensitively here; the forward path keeps its existing comparisons.
 void EfPro3emProxy::note_cloud_script_start() {
   const bool trigger = this->ble_demand_.note_script_start();
   ESP_LOGD(TAG, "Cloud Script.Start via MQTT%s", trigger ? " (onboarding auto-off trigger)" : "");
 }
 
+// Virtual meter: complete Shelly response for one request frame. Main loop only,
+// synchronous, no BLE / FreeRTOS calls and no forwarding, so it serves BLE, HTTP
+// and WS via dispatch_() and RPC received over MQTT (PLAN_B4: dispatch_sync ->
+// inject_dst(resp, src) -> publish to <src>/rpc). Base method names are matched
+// case-insensitively here; the forward path keeps its existing comparisons.
 std::string EfPro3emProxy::dispatch_sync(const std::string &req_json) {
   const std::string method = extract_method(req_json);
   const std::string id_tok = extract_id_token(req_json);
@@ -1103,12 +1128,15 @@ void EfPro3emProxy::request_ble(bool on) {
 void EfPro3emProxy::log_onboarding_off_() {
   const OnboardOff why = this->ble_demand_.take_onboarding_off();
 #ifdef USE_EF_RPC_BACKEND
-  const unsigned d = (unsigned) (this->ble_demand_.onboarding_timeout() / 1000);
+  if (why == OnboardOff::NONE)
+    return;
+  char d[16];
+  fmt_onboarding_delay(d, sizeof(d), this->ble_demand_.onboarding_timeout());
   if (why == OnboardOff::SCRIPT)
-    ESP_LOGI(TAG, "BLE auto-off: onboarding done (Script.Start via MQTT after MQTT.SetConfig over BLE, delay %u s)", d);
+    ESP_LOGI(TAG, "BLE auto-off: onboarding done (Script.Start via MQTT after MQTT.SetConfig over BLE, delay %s)", d);
   else if (why == OnboardOff::FALLBACK)
     ESP_LOGI(TAG, "BLE auto-off: onboarding done (no Script.Start within 30 s after the cloud connected; "
-                  "MQTT.SetConfig over BLE, delay %u s)", d);
+                  "MQTT.SetConfig over BLE, delay %s)", d);
 #else
   (void) why;
 #endif

@@ -136,7 +136,8 @@ class BleDemand {
   // accepted Script.Start via MQTT (note_script_start) or ONBOARDING_FALLBACK_MS after that
   // edge. BLE off ms after the trigger; a connected client makes it RESTART_OFF (no
   // "no client" condition). Nothing cancels a fired trigger but the end of the session or a
-  // further accepted BLE SetConfig (start over). ONBOARDING_OFF (default) disables it.
+  // further accepted BLE SetConfig (start over; one that leaves no broker: cancel_onboarding).
+  // ONBOARDING_OFF (default) disables it.
   // ble_timeout is checked first.
   void onboarding_timeout(uint32_t ms) { this->onboard_ms_ = ms; }
   uint32_t onboarding_timeout() const { return this->onboard_ms_; }
@@ -146,6 +147,9 @@ class BleDemand {
       this->onboard_phase_ = 1;
   }
   bool onboarding_config() const { return this->onboard_phase_ != 0; }
+  // An accepted MQTT.SetConfig over BLE that leaves no broker stored: the onboarding is over
+  // without a cloud, a pending fallback or a fired trigger is dropped (Task 10 review NB1).
+  void cancel_onboarding() { this->end_onboarding_(); }
   // (2): fed by the proxy before every tick(). Down after (1), then up -> phase 3 (stamped by tick()).
   void cloud_connected(bool c) {
     if (this->onboard_phase_ == 1 && !c)

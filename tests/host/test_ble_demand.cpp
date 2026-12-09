@@ -1157,6 +1157,79 @@ int main() {
     CHECK(d.tick(6100 + 5000, true, 0) == BleCmd::BEGIN_STOP);
     CHECK(d.take_onboarding_off() == OnboardOff::SCRIPT);
   }
+  {  // Task 10 review NB1: an accepted BLE SetConfig that leaves no broker cancels a running auto-off
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(5000);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(100, true, 0);  // phase 4: fallback from 100
+    CHECK(d.remaining_ms(100) == FB + 5000);
+    d.cancel_onboarding();  // broker removed over BLE
+    CHECK(!d.onboarding_config());
+    CHECK(!d.onboarding_cloud());
+    CHECK(d.remaining_ms(100) == MIN10 - 90);  // only the ble_timeout remainder
+    CHECK(!d.note_script_start());             // T1 no longer counts
+    d.cloud_connected(false);
+    d.cloud_connected(true);                   // no edge without (1)
+    CHECK(d.tick(100 + FB + 5000, true, 0) == BleCmd::NONE);
+    CHECK(d.take_onboarding_off() == OnboardOff::NONE);
+    // also after a fired trigger (inside the delay)
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(40000, true, 0);
+    CHECK(d.note_script_start());
+    CHECK(d.tick(40100, true, 0) == BleCmd::NONE);  // triggered, off due at 45100
+    d.cancel_onboarding();
+    CHECK(d.tick(40100 + 5000, true, 0) == BleCmd::NONE);
+    CHECK(d.take_onboarding_off() == OnboardOff::NONE);
+    CHECK(d.state() == BleState::ON);
+  }
+  {  // Task 10 review NB4a: millis() wrap across the fallback and the delay
+    const uint32_t B = 0xFFFF0000u;
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(5000);
+    d.request(true);
+    CHECK(d.tick(B, false, 0, 100000) == BleCmd::ENABLE);
+    d.tick(B + 10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(B + 0xF000u, true, 0);  // edge 0x1000 ms before the wrap
+    const uint32_t E = B + 0xF000u;
+    CHECK(d.remaining_ms(E) == FB + 5000);
+    CHECK(d.tick(E + FB - 1, true, 0) == BleCmd::NONE);  // across the wrap
+    CHECK(d.tick(E + FB, true, 0) == BleCmd::NONE);      // T2 at E + FB, delay 5 s
+    CHECK(d.remaining_ms(E + FB) == 5000);
+    CHECK(d.tick(E + FB + 5000 - 1, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(E + FB + 5000, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_onboarding_off() == OnboardOff::FALLBACK);
+  }
+  {  // Task 10 review NB4b: ble_timeout 0s -> remaining_ms() is the onboarding remainder alone
+    BleDemand d;
+    d.configure(true, 0);
+    d.onboarding_timeout(5000);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    d.tick(10, true, 0);
+    CHECK(d.remaining_ms(10) == 0);  // nothing pending yet
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(100, true, 0);
+    CHECK(d.remaining_ms(100) == FB + 5000);
+    CHECK(d.remaining_ms(100 + 1000) == FB + 4000);
+    CHECK(d.tick(100 + FB, true, 0) == BleCmd::NONE);  // T2, delay 5 s from here
+    CHECK(d.remaining_ms(100 + FB) == 5000);
+    CHECK(d.tick(100 + FB + 5000, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_onboarding_off() == OnboardOff::FALLBACK);
+  }
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;
