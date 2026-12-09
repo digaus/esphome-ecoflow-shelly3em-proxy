@@ -101,6 +101,10 @@ AssembleResult assemble_sample(const SensorReadings &r, bool link_ok, SampleIn *
         out->ph[p].freq = out->ph[0].freq;
       }
     }
+  } else if (r.energy_total) {
+    EnergyIn tot;
+    energy_ok = read_energy(r, 0, &tot);
+    split_energy(tot, true, out->en);
   } else {
     for (int p = 0; p < 3; p++)
       energy_ok = read_energy(r, p, &out->en[p]) && energy_ok;

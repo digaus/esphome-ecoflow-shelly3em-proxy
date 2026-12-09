@@ -8,6 +8,9 @@ Two mutually exclusive layouts:
 - single total: `total_power` (split equally onto phases a/b/c by default,
   `total_split: phase_a` puts it all on phase a) with optional `voltage`,
   `frequency`, `energy`, `energy_returned`.
+- per phase may instead take the installation's total counters at the sensors
+  level: `energy` / `energy_returned` next to the phase blocks (split equally
+  onto the phases; not together with per-phase energy).
 
 Units come from the referenced sensor's `unit_of_measurement` and are
 converted to the base units W, V, A, Hz, Wh (power factor 0..1).
@@ -90,11 +93,8 @@ PHASE_SCHEMA = cv.Schema(
 def _check_layout(config):
     phases = [p for p in PHASES if p in config]
     total = CONF_TOTAL_POWER in config
-    top_level = [
-        k
-        for k in (CONF_VOLTAGE, CONF_FREQUENCY, CONF_ENERGY, CONF_ENERGY_RETURNED)
-        if k in config
-    ]
+    top_level = [k for k in (CONF_VOLTAGE, CONF_FREQUENCY) if k in config]
+    total_energy = [k for k in (CONF_ENERGY, CONF_ENERGY_RETURNED) if k in config]
     if total and phases:
         raise cv.Invalid(
             "sensors: use either 'total_power' or 'phase_a'/'phase_b'/'phase_c', not both"
@@ -111,7 +111,15 @@ def _check_layout(config):
             f"sensors: '{top_level[0]}' at this level is only valid with 'total_power'; "
             "put it into the phase blocks"
         )
-    blocks = [config] if total else [config[p] for p in PHASES]
+    # PLAN_B5 Task 5: after the three-phase check, so config[p] exists for every phase.
+    if not total and total_energy and any(
+        CONF_ENERGY in config[p] or CONF_ENERGY_RETURNED in config[p] for p in PHASES
+    ):
+        raise cv.Invalid(
+            "sensors: set the energy counters either once at the 'sensors' level "
+            "(installation totals, split equally onto the phases) or in the phase blocks, not both"
+        )
+    blocks = [config] if total else [config[p] for p in PHASES] + ([config] if total_energy else [])
     for block in blocks:
         if CONF_ENERGY_RETURNED in block and CONF_ENERGY not in block:
             raise cv.Invalid("sensors: 'energy_returned' needs 'energy' in the same block")
@@ -122,7 +130,6 @@ def _check_layout(config):
                 "sensors: 'energy' must be set in all three phase blocks or in none"
             )
     return config
-
 
 SENSORS_SCHEMA = cv.All(
     cv.Schema(
@@ -169,6 +176,9 @@ def iter_slots(config):
         for key in FIELD_INDEX:
             if key in config[phase]:
                 yield idx, key, config[phase][key]
+    for key in (CONF_ENERGY, CONF_ENERGY_RETURNED):
+        if key in config:  # PLAN_B5 Task 5: installation totals in the free index-0 energy slots
+            yield 0, key, config[key]
 
 
 def _unit_factor(key, sensor_id, full_config):
@@ -232,6 +242,8 @@ async def sensors_to_code(meter, config, stale_timeout):
     if CONF_TOTAL_POWER in config:
         # PLAN_B5 (Human decision 2026-12-09): default equal split of power and energy.
         cg.add(src.set_total_split(TOTAL_SPLITS[config.get(CONF_TOTAL_SPLIT, "equal")]))
+    if CONF_TOTAL_POWER not in config and CONF_ENERGY in config:
+        cg.add(src.set_energy_total(True))  # PLAN_B5 Task 5
     # Only HA power slots tie the source to the HA API link (review NB2): an
     # optional HA slot (voltage, energy, ...) that goes NaN is simply absent.
     power_from_ha = False

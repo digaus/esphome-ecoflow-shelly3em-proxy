@@ -39,9 +39,14 @@ enum class TotalSplit : uint8_t { EQUAL, PHASE_A };
 // - fresh[p]:    liveness of the power slot of phase p.
 // total_mode: only index 0 is used (total_power, voltage, frequency, energy,
 // energy_returned of the whole installation).
+// energy_total: index 0 energy slots are installation totals (phase mode).
 struct SensorReadings {
   bool total_mode = false;
   TotalSplit total_split = TotalSplit::EQUAL;  // total_mode only (PLAN_B5)
+  // PLAN_B5 Task 5: phase mode with sensors-level energy / energy_returned: the energy
+  // slots of index 0 hold the installation totals, split equally onto the phases.
+  // Mutually exclusive with per-phase energy (config validation).
+  bool energy_total = false;
   bool has[3][NUM_FIELDS];
   float raw[3][NUM_FIELDS];
   float scale[3][NUM_FIELDS];
@@ -66,6 +71,7 @@ enum class AssembleResult : uint8_t { OK, POWER_MISSING, NOT_FRESH, LINK_DOWN };
 //   power P -> a = b = P/3, c = P - 2a (bit-exact sum); energy counters E -> E/3 on each
 //   phase (each phase stays monotone; sum equals E to <= 2 ulp). PHASE_A: phase a gets
 //   total power and energy, phases b/c 0 W and 0 Wh (if energy is configured).
+// - energy_total (phase mode): energy E -> E/3 on each phase, as total_split EQUAL.
 AssembleResult assemble_sample(const SensorReadings &r, bool link_ok, SampleIn *out, int *bad_phase);
 
 // Wrap-safe publish scheduling on millis(): due when the last attempt is at

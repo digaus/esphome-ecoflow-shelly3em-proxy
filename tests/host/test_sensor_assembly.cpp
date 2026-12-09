@@ -468,6 +468,73 @@ static void test_total_split_equal_missing_energy() {
   CHECK_NEAR(s.ph[2].power, 100.0);  // power is still split
 }
 
+static void test_phase_mode_total_energy() {
+  SensorReadings r;
+  r.energy_total = true;  // sensors-level energy in phase mode (PLAN_B5 Task 5)
+  set(r, 0, FIELD_POWER, 2000.0f);
+  set(r, 1, FIELD_POWER, 0.0f);
+  set(r, 2, FIELD_POWER, -300.0f);
+  set(r, 0, FIELD_ENERGY, 1234.567f, 1000.0f);        // kWh, installation import
+  set(r, 0, FIELD_ENERGY_RETURNED, 89.5f, 1000.0f);   // kWh, installation export
+  SampleIn s;
+  int bad;
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  CHECK_NEAR(s.ph[0].power, 2000.0);  // power stays per phase
+  CHECK_NEAR(s.ph[1].power, 0.0);
+  CHECK_NEAR(s.ph[2].power, -300.0);
+  for (int p = 0; p < 3; p++) {
+    CHECK_NEAR(s.en[p].act, 1234.567f * 1000.0 / 3.0);
+    CHECK_NEAR(s.en[p].act_ret, 89.5 * 1000.0 / 3.0);
+  }
+  EmDataOut d = derive_emdata(s);
+  CHECK(d.valid);
+  CHECK(fmt_num(d.total_act, 2) == fmt_num(static_cast<double>(1234.567f) * 1000.0, 2));
+  CHECK(fmt_num(d.total_act_ret, 2) == fmt_num(89500.0, 2));
+  // unusable total counter: all energy NAN for this sample (meter holds its counters)
+  r.raw[0][FIELD_ENERGY] = NAN;
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  for (int p = 0; p < 3; p++)
+    CHECK(std::isnan(s.en[p].act) && std::isnan(s.en[p].act_ret));
+  // only import configured: export counts as 0
+  SensorReadings q;
+  q.energy_total = true;
+  for (int p = 0; p < 3; p++)
+    set(q, p, FIELD_POWER, 100.0f);
+  set(q, 0, FIELD_ENERGY, 3000.0f);
+  CHECK(assemble_sample(q, true, &s, &bad) == AssembleResult::OK);
+  CHECK(derive_emdata(s).valid);
+  CHECK(derive_emdata(s).total_act_ret == 0.0);
+}
+
+// Human requirement 2026-12-09: per-phase energy counters behave exactly as before.
+static void test_phase_mode_per_phase_energy_unchanged() {
+  SensorReadings r;
+  CHECK(!r.energy_total);
+  set(r, 0, FIELD_POWER, 100.0f);
+  set(r, 1, FIELD_POWER, 200.0f);
+  set(r, 2, FIELD_POWER, 300.0f);
+  set(r, 0, FIELD_ENERGY, 1.5f, 1000.0f);
+  set(r, 1, FIELD_ENERGY, 2000.0f);
+  set(r, 2, FIELD_ENERGY, 0.0f);
+  set(r, 0, FIELD_ENERGY_RETURNED, 0.25f, 1000.0f);
+  SampleIn s;
+  int bad;
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  CHECK_NEAR(s.en[0].act, 1500.0);
+  CHECK_NEAR(s.en[1].act, 2000.0);
+  CHECK_NEAR(s.en[2].act, 0.0);
+  CHECK_NEAR(s.en[0].act_ret, 250.0);
+  CHECK(std::isnan(s.en[1].act_ret) && std::isnan(s.en[2].act_ret));  // not configured -> 0 in derive_emdata
+  EmDataOut d = derive_emdata(s);
+  CHECK(d.valid);
+  CHECK_NEAR(d.total_act, 3500.0);
+  CHECK_NEAR(d.total_act_ret, 250.0);
+  r.raw[1][FIELD_ENERGY] = NAN;  // one unusable phase counter: all energy NAN, as before
+  CHECK(assemble_sample(r, true, &s, &bad) == AssembleResult::OK);
+  for (int p = 0; p < 3; p++)
+    CHECK(std::isnan(s.en[p].act));
+}
+
 int main() {
   test_defaults();
   test_power_only_per_phase();
@@ -490,6 +557,8 @@ int main() {
   test_total_split_equal();
   test_total_split_equal_exact_totals();
   test_total_split_equal_missing_energy();
+  test_phase_mode_total_energy();
+  test_phase_mode_per_phase_energy_unchanged();
   if (g_fail != 0) {
     std::printf("%d CHECK(S) FAILED\n", g_fail);
     return 1;

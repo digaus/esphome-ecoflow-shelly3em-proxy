@@ -158,11 +158,15 @@ void SensorSource::dump_config() {
                                                                          : "total_power (all on phase a)";
   ESP_LOGCONFIG(TAG, "  sensors: %s, update interval %u ms, local max age %u ms, requires HA API: %s", mode,
                 (unsigned) this->update_interval_, (unsigned) this->max_age_, YESNO(this->require_api_));
+  if (this->readings_.energy_total)
+    ESP_LOGCONFIG(TAG, "    energy: installation totals, split equally onto a/b/c");
   for (int p = 0; p < 3; p++) {
     for (int f = 0; f < NUM_FIELDS; f++) {
       if (this->sensors_[p][f] == nullptr)
         continue;
-      ESP_LOGCONFIG(TAG, "    %s %s: x%g%s", this->readings_.total_mode ? "total" : PHASE_NAMES[p], FIELD_NAMES[f],
+      const bool total_slot = this->readings_.total_mode ||
+                              (this->readings_.energy_total && (f == FIELD_ENERGY || f == FIELD_ENERGY_RETURNED));
+      ESP_LOGCONFIG(TAG, "    %s %s: x%g%s", total_slot ? "total" : PHASE_NAMES[p], FIELD_NAMES[f],
                     (double) this->readings_.scale[p][f],
                     (f == FIELD_POWER && this->readings_.fresh[p].is_ha) ? " (HA)" : "");
     }
