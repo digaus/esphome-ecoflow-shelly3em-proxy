@@ -33,6 +33,13 @@ touched.
   MAC**: it advertises as `EcoFlowPro3EM-<MAC>`.
 - The real meter is discovered via **mDNS** (`_shelly._tcp`, filtered to the
   3-phase EM family) and picked through a Home Assistant / web `select`.
+  After a reboot the proxy first asks the saved meter's last known IP directly
+  and accepts the answer only if `Shelly.GetDeviceInfo` returns the saved
+  meter's id and MAC; then it asks mDNS for exactly that meter. The full scan
+  (up to 100 answers, depending on free memory) fills the select list. When
+  mDNS reports a new address for the meter, the proxy follows it; if another
+  device answers at the meter's old address, the proxy forwards nothing until
+  it has found the meter again.
 - The selected target is **persisted to flash**, so after a reboot the proxy
   re-advertises the same EcoFlow identity the app already onboarded.
 - The blocking HTTP forward runs in a dedicated **FreeRTOS worker task** so BLE
@@ -99,7 +106,7 @@ switch:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `rescan_interval` | `30s` | How often to re-run the mDNS meter scan. |
+| `rescan_interval` | `30s` | How often to re-run the full mDNS meter scan (fills the select list; the saved meter is looked up directly first). |
 | `ef_model` | `EFPEM-003CEBEU120` | EFPEM model string reported in `Shelly.GetDeviceInfo`. |
 | `ef_fw` | `20261113-111618/2.2.1-gffa2ea1` | EFPEM firmware id string. |
 | `ef_ver` | `2.2.1` | EFPEM version string. |
@@ -187,6 +194,7 @@ modem sleep the ping rose from ~19 ms to ~200 ms in a measurement (BLE off).
 2. Open the node's web UI (port 80; port 8080 if you enabled `lan_mode: proxy`)
    or Home Assistant. Wait for mDNS to
    discover your meter(s), then pick one in the **Proxy Target** dropdown.
+   On later boots the saved meter is reconnected within seconds.
 3. Turn on the **BLE** switch, then add a *Shelly Pro3EM* energy meter in the EcoFlow app and let it onboard the proxy over Bluetooth. The selection is persisted across reboots; BLE switches itself off again `ble_timeout` (10 min) after the app disconnected.
 
 ## LAN RPC interface (opt-in: `lan_mode: proxy`)
