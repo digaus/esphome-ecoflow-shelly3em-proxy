@@ -1,0 +1,55 @@
+#pragma once
+// Forward-mode discovery helpers (PLAN_C1). Framework-free: no ESPHome / ESP-IDF
+// includes, host-tested by tests/host/test_discovery_util.cpp.
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace esphome::ef_pro3em_proxy {
+
+// MAC (12 upper-case characters) = the token after the last '-' of a Shelly mDNS
+// instance label / device id, e.g. "shellypro3em-a1b2c3d4e5f6" -> "A1B2C3D4E5F6".
+// "" if there is no '-' or the token is not exactly 12 characters. Same rule as the
+// inline code in process_mdns_results_() before PLAN_C1 (no hex check).
+std::string mac_from_instance(const std::string &instance);
+
+// Strict dotted-quad IPv4: four decimal fields 0-255, 1-3 digits each, nothing else.
+// Returns the address as a.b.c.d -> (a << 24) | (b << 16) | (c << 8) | d.
+std::optional<uint32_t> parse_ipv4(const std::string &s);
+
+// Last known IP of the saved target from the persisted pair (pref_instance, pref_ip):
+// pref_ip if pref_instance equals saved_target (case-insensitive, both non-empty) and
+// pref_ip is a valid IPv4 other than 0.0.0.0 and 255.255.255.255; "" otherwise.
+std::string saved_ip_for(const std::string &pref_instance, const std::string &pref_ip,
+                         const std::string &saved_target);
+
+// Identity probe of the saved target at its last known IP (Shelly.GetDeviceInfo).
+enum class ProbeVerdict : uint8_t {
+  MATCH,      // result.id == instance and result.mac == mac_from_instance(instance)
+  MISMATCH,   // an answer, but not from the saved meter (or not a device-info result)
+  NO_ANSWER,  // transport failure (empty body)
+};
+struct ProbeResult {
+  ProbeVerdict verdict{ProbeVerdict::NO_ANSWER};
+  std::string app;  // result.app on MATCH, else ""
+};
+// resp: raw HTTP body ("" = no answer). Both comparisons are case-insensitive. An
+// instance without a usable MAC (mac_from_instance() == "") never matches.
+ProbeResult check_device_info(const std::string &resp, const std::string &instance);
+
+// Foreign-answer check of a forwarded response (PLAN_C1, forward to the selected
+// target): true if the frame names a sender device ("src", the first such key, i.e. the
+// top-level one in Shelly frames) that is not expected_id (case-insensitive). False if
+// expected_id is empty or the frame carries no "src" (no evidence either way).
+bool answer_from_other_device(const std::string &resp, const std::string &expected_id);
+
+// max_results for the full _shelly._tcp browse, from the free internal heap in bytes:
+// (free - BROWSE_HEAP_RESERVE) / BROWSE_RESULT_BYTES, clamped to
+// [BROWSE_MIN_RESULTS, BROWSE_MAX_RESULTS]. BROWSE_MIN_RESULTS = the cap before PLAN_C1.
+static constexpr uint32_t BROWSE_MIN_RESULTS = 20;
+static constexpr uint32_t BROWSE_MAX_RESULTS = 100;
+static constexpr uint32_t BROWSE_RESULT_BYTES = 512;   // estimate per result incl. heap overhead (PLAN_C1 A3)
+static constexpr uint32_t BROWSE_HEAP_RESERVE = 40960;  // left free for everything else during the 2 s browse
+uint32_t browse_max_results(uint32_t free_internal);
+
+}  // namespace esphome::ef_pro3em_proxy
