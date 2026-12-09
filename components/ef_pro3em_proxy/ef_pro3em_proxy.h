@@ -112,6 +112,10 @@ class EfPro3emProxy : public Component {
   // ---- BLE on demand (PLAN_B1b) ----
   void set_ble_mode(BleMode m) { this->ble_mode_ = m; }
   void set_ble_timeout(uint32_t ms) { this->ble_timeout_ = ms; }  // 0 = never
+  // PLAN_B4 Task 10: on_demand + virtual meter with mqtt_client:. Delay after the onboarding trigger, or
+  // disabled. Stored only in ble_demand_ (no proxy member: RAM); configure() leaves it alone.
+  void set_ble_onboarding_timeout(uint32_t ms) { this->ble_demand_.onboarding_timeout(ms); }
+  void disable_ble_onboarding_auto_off() { this->ble_demand_.onboarding_timeout(BleDemand::ONBOARDING_OFF); }
 #ifdef USE_SWITCH
   void set_ble_switch(switch_::Switch *sw) { this->ble_switch_ = sw; }
 #endif
@@ -120,7 +124,7 @@ class EfPro3emProxy : public Component {
   bool ble_wanted() const { return this->ble_demand_.wanted(); }
   // "off" / "starting" / "on" / "stopping"
   const char *ble_state() const { return BleDemand::state_str(this->ble_demand_.state()); }
-  // Seconds until the on_demand auto-off, 0 if none is pending.
+  // Seconds until the next on_demand auto-off (ble_timeout or, Task 10, the onboarding off), 0 if none is pending.
   uint32_t ble_off_in_s() const;
   // True while a BLE switch-on stays refused (low heap at a boot enable, or no restart allowed in
   // this boot; PLAN_B4 Task 5a/5d).
@@ -181,6 +185,8 @@ class EfPro3emProxy : public Component {
   // other tasks (e.g. an esp-mqtt event handler) must hand the frame to loop()
   // first (queue) and call this there.
   std::string dispatch_sync(const std::string &req_json);
+  // PLAN_B4 Task 10: an accepted Script.Start arrived via MQTT (MqttClientLink::on_message_, main loop).
+  void note_cloud_script_start();
 #endif
 
  protected:
@@ -213,6 +219,7 @@ class EfPro3emProxy : public Component {
 
   // ---- BLE on demand / stack lifecycle (PLAN_B1b) ----
   void ble_demand_tick_();      // switch + auto-off -> esp32_ble enable()/disable()
+  void log_onboarding_off_();   // PLAN_B4 Task 10
   void publish_ble_state_();    // switch state <- ble_demand_.wanted()
   void on_ble_up_();            // stack (re)started and server running
   void on_ble_down_();          // stack stopped (by us or by anyone else)

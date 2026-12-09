@@ -889,6 +889,274 @@ int main() {
     CHECK(d.tick(300, true, 1) == BleCmd::NONE);
     CHECK(d.tick(200 + BleDemand::STOP_GRACE_MS, true, 1) == BleCmd::RESTART_OFF);
   }
+  // --- PLAN_B4 Task 10: BLE off right after onboarding (Script.Start via MQTT, 30 s fallback) ---
+  const uint32_t FB = BleDemand::ONBOARDING_FALLBACK_MS;
+  {  // T1: Script.Start via MQTT after the BLE SetConfig and the link edge -> off at once (delay 0), normal stop
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    CHECK(d.onboarding_timeout() == 0);
+    d.restart_off(true);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);
+    d.tick(10, true, 0);  // ON
+    d.note_onboarding_config();  // MQTT.SetConfig over BLE accepted, broker stored
+    CHECK(d.onboarding_config());
+    d.cloud_connected(false);  // link re-applies
+    CHECK(d.tick(50, true, 0) == BleCmd::NONE);
+    d.cloud_connected(true);   // new session up: fallback timer starts at the next tick
+    CHECK(d.onboarding_cloud());
+    CHECK(d.tick(100, true, 0) == BleCmd::NONE);
+    CHECK(d.remaining_ms(100) == FB);  // T2 bound (+ delay 0), smaller than ble_timeout
+    CHECK(d.note_script_start());      // cloud Script.Start via MQTT: takes the trigger
+    CHECK(!d.note_script_start());     // a second one: no new trigger
+    CHECK(d.tick(200, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(!d.wanted());
+    CHECK(d.take_onboarding_off() == OnboardOff::SCRIPT);
+    CHECK(d.take_onboarding_off() == OnboardOff::NONE);  // cleared by reading
+    CHECK(!d.take_auto_off());
+    CHECK(!d.onboarding_config());  // session ended
+    CHECK(d.tick(201, true, 0) == BleCmd::DISABLE);  // no client was ever seen
+    CHECK(!d.restart_pending());
+  }
+  {  // T1 with the app still connected -> RESTART_OFF (decision 2)
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.restart_off(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 1);  // ON, app connected
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    CHECK(d.tick(100, true, 1) == BleCmd::NONE);
+    d.note_script_start();
+    CHECK(d.tick(200, true, 1) == BleCmd::RESTART_OFF);
+    CHECK(d.take_onboarding_off() == OnboardOff::SCRIPT);
+    CHECK(d.restart_pending());
+  }
+  {  // T1 in the app's reconnect gap: inside the settle window, the app reconnects in the stop grace -> RESTART_OFF
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.restart_off(true);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 1);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(100, true, 1);
+    CHECK(d.tick(1000, true, 0) == BleCmd::NONE);  // app disconnected at 1000 (last client seen at 100)
+    d.note_script_start();
+    CHECK(d.tick(2000, true, 0) == BleCmd::BEGIN_STOP);  // within DISCONNECT_SETTLE_MS: waits in STOPPING
+    CHECK(d.take_onboarding_off() == OnboardOff::SCRIPT);
+    CHECK(d.tick(2400, true, 1) == BleCmd::NONE);  // app reconnects
+    CHECK(d.tick(2000 + BleDemand::STOP_GRACE_MS, true, 1) == BleCmd::RESTART_OFF);
+  }
+  {  // NB1: Script.Start via MQTT while the new session is not yet fed as up (phase 2) -> T1 (old session was seen down)
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);  // phase 2
+    CHECK(d.tick(50, true, 0) == BleCmd::NONE);
+    CHECK(d.note_script_start());  // link loop handled it before the proxy saw connected
+    CHECK(d.tick(60, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_onboarding_off() == OnboardOff::SCRIPT);
+  }
+  {  // T2 fallback: no Script.Start within 30 s after the edge; a link drop does not stop the timer
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(1000, true, 0);      // fallback from 1000
+    d.cloud_connected(false);   // link drops (starvation)
+    CHECK(d.tick(1000 + FB - 1, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(1000 + FB, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_onboarding_off() == OnboardOff::FALLBACK);
+  }
+  {  // delay after the trigger (ble_onboarding_timeout 5 s = YAML default)
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(5000);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(100, true, 0);
+    CHECK(d.remaining_ms(100) == FB + 5000);
+    CHECK(d.note_script_start());
+    CHECK(d.tick(200, true, 0) == BleCmd::NONE);  // triggered at 200
+    CHECK(d.remaining_ms(200) == 5000);
+    CHECK(d.tick(200 + 5000 - 1, true, 1) == BleCmd::NONE);  // a client does not cancel
+    CHECK(d.tick(200 + 5000, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_onboarding_off() == OnboardOff::SCRIPT);
+  }
+  {  // no edge (old session still up) -> no fallback start, a Script.Start is ignored; then only ble_timeout
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    CHECK(!d.note_script_start());  // before any BLE SetConfig: ignored
+    d.cloud_connected(true);        // old session (ignored: no SetConfig yet)
+    d.note_onboarding_config();
+    d.cloud_connected(true);        // re-apply not processed yet
+    CHECK(!d.onboarding_cloud());
+    CHECK(!d.note_script_start());  // over the old session (phase 1): ignored
+    CHECK(d.tick(100, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(100 + 2 * FB, true, 0) == BleCmd::NONE);
+    d.cloud_connected(false);   // new config never connects
+    CHECK(d.tick(10 + MIN10, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_auto_off());
+    CHECK(d.take_onboarding_off() == OnboardOff::NONE);
+  }
+  {  // a second SetConfig over BLE starts over (fallback restarts after the new edge)
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(100, true, 0);  // fallback from 100
+    d.note_onboarding_config();
+    CHECK(!d.onboarding_cloud());
+    CHECK(d.tick(100 + FB, true, 0) == BleCmd::NONE);  // old fallback gone
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(40000, true, 0);  // fallback from 40000
+    CHECK(d.tick(40000 + FB - 1, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(40000 + FB, true, 0) == BleCmd::BEGIN_STOP);
+  }
+  {  // disabled (default ONBOARDING_OFF, and set explicitly): no effect
+    BleDemand d;
+    d.configure(true, MIN10);
+    CHECK(d.onboarding_timeout() == BleDemand::ONBOARDING_OFF);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(100, true, 0);
+    CHECK(!d.note_script_start());  // disabled: no trigger (phase still moves, no effect)
+    CHECK(d.tick(200, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(200 + 2 * FB, true, 0) == BleCmd::NONE);
+    CHECK(d.remaining_ms(200 + 2 * FB) == MIN10 - (200 + 2 * FB - 10));
+    d.onboarding_timeout(BleDemand::ONBOARDING_OFF);
+    CHECK(d.tick(300 + 2 * FB, true, 0) == BleCmd::NONE);
+  }
+  {  // always mode: no effect
+    BleDemand d;
+    d.configure(false, 0);
+    d.onboarding_timeout(0);
+    d.tick(0, true, 0);  // boot stack adopted
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(10, true, 0);
+    CHECK(!d.note_script_start());  // always mode: no trigger
+    CHECK(d.tick(20, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(20 + 2 * FB, true, 0) == BleCmd::NONE);
+    CHECK(d.wanted());
+    CHECK(d.remaining_ms(20) == 0);
+  }
+  {  // ble_timeout due in the same tick -> its reason
+    BleDemand d;
+    d.configure(true, 1000);  // due at 1010
+    d.onboarding_timeout(0);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(500, true, 0);
+    d.note_script_start();
+    CHECK(d.tick(1010, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_auto_off());
+    CHECK(d.take_onboarding_off() == OnboardOff::NONE);
+  }
+  {  // note_onboarding_config counts only while ON (ignored in STARTING and STOPPING)
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.request(true);
+    CHECK(d.tick(0, false, 0, 100000) == BleCmd::ENABLE);  // STARTING
+    d.note_onboarding_config();
+    CHECK(!d.onboarding_config());
+    d.tick(10, true, 1);  // ON with a client
+    d.request(false);
+    CHECK(d.tick(20, true, 1) == BleCmd::BEGIN_STOP);  // STOPPING (restart_off not set)
+    d.note_onboarding_config();
+    CHECK(!d.onboarding_config());
+  }
+  {  // the session ends with the stack: a manual stop clears it, an adopted stack starts without it
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(0);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(20, true, 0);  // fallback running
+    d.request(false);
+    CHECK(d.tick(30, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_onboarding_off() == OnboardOff::NONE);  // manual stop
+    CHECK(!d.onboarding_config());
+    CHECK(d.tick(40, true, 0) == BleCmd::DISABLE);
+    d.tick(50, false, 0);  // OFF
+    d.note_onboarding_config();  // ignored while not ON
+    CHECK(!d.onboarding_config());
+    d.tick(60, true, 0);  // external ble.enable: adopted ON
+    CHECK(d.state() == BleState::ON);
+    CHECK(!d.note_script_start());  // no session config: ignored
+    CHECK(d.tick(70 + 2 * FB, true, 0) == BleCmd::NONE);
+  }
+  {  // cycle 23 NB1: a further BLE SetConfig after a fired trigger (inside the delay) starts over
+    BleDemand d;
+    d.configure(true, MIN10);
+    d.onboarding_timeout(5000);
+    d.request(true);
+    d.tick(0, false, 0, 100000);
+    d.tick(10, true, 0);
+    d.note_onboarding_config();
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(100, true, 0);
+    CHECK(d.note_script_start());
+    CHECK(d.tick(200, true, 0) == BleCmd::NONE);  // triggered at 200, off due at 5200
+    d.note_onboarding_config();                   // phase 6 -> 1: the fired trigger is discarded
+    CHECK(d.onboarding_config());
+    CHECK(!d.onboarding_cloud());
+    CHECK(d.tick(200 + 5000, true, 0) == BleCmd::NONE);
+    CHECK(d.take_onboarding_off() == OnboardOff::NONE);
+    d.cloud_connected(false);
+    d.cloud_connected(true);
+    d.tick(6000, true, 0);
+    CHECK(d.note_script_start());
+    CHECK(d.tick(6100, true, 0) == BleCmd::NONE);
+    CHECK(d.tick(6100 + 5000, true, 0) == BleCmd::BEGIN_STOP);
+    CHECK(d.take_onboarding_off() == OnboardOff::SCRIPT);
+  }
   if (g_fail == 0)
     std::printf("ALL TESTS PASSED\n");
   return g_fail == 0 ? 0 : 1;

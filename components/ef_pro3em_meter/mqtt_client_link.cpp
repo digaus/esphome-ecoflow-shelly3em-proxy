@@ -449,6 +449,9 @@ void MqttClientLink::on_message_(const std::string &topic, const std::string &pa
   std::string resp = this->proxy_->dispatch_sync(payload);
   if (resp.empty())
     return;
+  // PLAN_B4 Task 10: the cloud's accepted Script.Start ends onboarding (BLE auto-off trigger T1).
+  if (ef_pro3em_proxy::rpc_accepted(payload, resp, "script.start"))
+    this->proxy_->note_cloud_script_start();
   this->publish_(reply, ef_pro3em_proxy::inject_dst(resp, src), 1, false);
 }
 

@@ -90,5 +90,8 @@ std::string build_put_user_ca(uint32_t id, const std::string &chunk, bool append
 std::optional<uint32_t> put_user_ca_len(const std::string &resp);
 // "connected" from an MQTT.GetStatus response envelope; nullopt if not true/false.
 std::optional<bool> mqtt_status_connected(const std::string &resp);
+// PLAN_B4 Task 10: `req`'s method equals `method_lc` (compared lower-case) and `resp` is its success
+// envelope (a "result" object). Another method, an error envelope or "" -> false.
+bool rpc_accepted(const std::string &req, const std::string &resp, const char *method_lc);
 
 }  // namespace esphome::ef_pro3em_proxy

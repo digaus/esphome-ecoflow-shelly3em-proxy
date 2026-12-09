@@ -25,6 +25,8 @@ CONF_RPC_PORT = "rpc_port"
 CONF_NOTIFY_INTERVAL = "notify_interval"
 CONF_BLE_MODE = "ble_mode"
 CONF_BLE_TIMEOUT = "ble_timeout"
+CONF_BLE_ONBOARDING_AUTO_OFF = "ble_onboarding_auto_off"
+CONF_BLE_ONBOARDING_TIMEOUT = "ble_onboarding_timeout"
 
 ef_pro3em_proxy_ns = cg.esphome_ns.namespace("ef_pro3em_proxy")
 EfPro3emProxy = ef_pro3em_proxy_ns.class_("EfPro3emProxy", cg.Component)
@@ -45,6 +47,14 @@ def _ble_timeout(value):
     ms = value.total_milliseconds
     if ms != 0 and not 10_000 <= ms <= 86_400_000:
         raise cv.Invalid("ble_timeout must be 0s (never) or between 10s and 24h")
+    return value
+
+
+def _ble_onboarding_timeout(value):
+    # PLAN_B4 Task 10: delay after the onboarding trigger (default 5s: the app's follow-up BLE requests); 0s = at once.
+    value = cv.positive_time_period_milliseconds(value)
+    if value.total_milliseconds > 86_400_000:
+        raise cv.Invalid("ble_onboarding_timeout must be between 0s and 24h")
     return value
 
 
@@ -87,6 +97,9 @@ CONFIG_SCHEMA = cv.All(
                 BLE_MODES, lower=True
             ),
             cv.Optional(CONF_BLE_TIMEOUT, default="10min"): _ble_timeout,
+            # PLAN_B4 Task 10: on_demand + virtual meter with mqtt_client: only; no effect otherwise.
+            cv.Optional(CONF_BLE_ONBOARDING_AUTO_OFF, default=True): cv.boolean,
+            cv.Optional(CONF_BLE_ONBOARDING_TIMEOUT, default="5s"): _ble_onboarding_timeout,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _consume_proxy_sockets,
@@ -167,6 +180,10 @@ async def to_code(config):
     cg.add(var.set_notify_interval(config[CONF_NOTIFY_INTERVAL]))
     cg.add(var.set_ble_mode(config[CONF_BLE_MODE]))
     cg.add(var.set_ble_timeout(config[CONF_BLE_TIMEOUT]))
+    if config[CONF_BLE_ONBOARDING_AUTO_OFF]:
+        cg.add(var.set_ble_onboarding_timeout(config[CONF_BLE_ONBOARDING_TIMEOUT]))
+    else:
+        cg.add(var.disable_ble_onboarding_auto_off())
     web = CORE.config.get("web_server")
     cg.add(var.set_web_port(web.get(CONF_PORT, 80) if web is not None else 0))
     if config[CONF_LAN_MODE] == "proxy":

@@ -39,6 +39,12 @@ class RpcBackend {
   virtual std::string identity_mac() = 0;
   virtual const char *backend_name() const = 0;
   virtual std::string status_detail() const { return ""; }
+  // PLAN_B4 Task 10: inputs of the BLE onboarding auto-off. Main loop only, cheap (read every
+  // loop). Defaults: no cloud MQTT link -> the auto-off never fires.
+  // The stored MQTT config names a broker (enable and a non-empty server) and a cloud MQTT client is built in.
+  virtual bool cloud_server_set() const { return false; }
+  // The cloud MQTT session is up.
+  virtual bool cloud_connected() const { return false; }
 };
 
 }  // namespace esphome::ef_pro3em_proxy

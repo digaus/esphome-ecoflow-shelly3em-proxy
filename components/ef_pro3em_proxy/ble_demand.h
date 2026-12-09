@@ -30,6 +30,9 @@ enum class BleCmd : uint8_t {
 
 enum class BleState : uint8_t { OFF, STARTING, ON, STOPPING, DISABLING };
 
+// PLAN_B4 Task 10: why the onboarding auto-off fired (take_onboarding_off()).
+enum class OnboardOff : uint8_t { NONE, SCRIPT, FALLBACK };
+
 class BleDemand {
  public:
   // After BEGIN_STOP, wait at most this long for the clients to disconnect.
@@ -56,6 +59,11 @@ class BleDemand {
   // ACL timer on the loop task (task WDT 5 s). Covers that timer case and a slow phone ack;
   // not measured (Task 5e Step 7 R10b checks it).
   static constexpr uint32_t DISCONNECT_SETTLE_MS = 5000;
+  // PLAN_B4 Task 10 (Human decision 2026-12-09): no Script.Start via MQTT this long after the
+  // cloud link came up following the BLE MQTT.SetConfig -> onboarding counts as done.
+  static constexpr uint32_t ONBOARDING_FALLBACK_MS = 30000;
+  // PLAN_B4 Task 10: onboarding_timeout() value that disables the onboarding auto-off (default).
+  static constexpr uint32_t ONBOARDING_OFF = UINT32_MAX;
 
   // on_demand: BLE is off after boot and turns itself off after timeout_ms
   // without a connected client (0 = never). always: BLE is wanted after boot,
@@ -119,6 +127,41 @@ class BleDemand {
     this->wanted_ = false;
     this->requested_ = false;
     this->boot_try_ = false;
+  }
+
+  // PLAN_B4 Task 10 (Human decisions 2026-12-08 BREAK B, 2026-12-09 after V7b): on_demand only.
+  // In a BLE session (stack ON): an accepted MQTT.SetConfig over BLE stored a broker
+  // (note_onboarding_config), then the cloud link went down and up (cloud_connected; the
+  // SetConfig re-applies it asynchronously, an old session may still be up). Trigger: an
+  // accepted Script.Start via MQTT (note_script_start) or ONBOARDING_FALLBACK_MS after that
+  // edge. BLE off ms after the trigger; a connected client makes it RESTART_OFF (no
+  // "no client" condition). Nothing cancels a fired trigger but the end of the session or a
+  // further accepted BLE SetConfig (start over). ONBOARDING_OFF (default) disables it.
+  // ble_timeout is checked first.
+  void onboarding_timeout(uint32_t ms) { this->onboard_ms_ = ms; }
+  uint32_t onboarding_timeout() const { return this->onboard_ms_; }
+  // (1): only while ON (BLE writes need a running stack); a further one starts over.
+  void note_onboarding_config() {
+    if (this->state_ == BleState::ON)
+      this->onboard_phase_ = 1;
+  }
+  bool onboarding_config() const { return this->onboard_phase_ != 0; }
+  // (2): fed by the proxy before every tick(). Down after (1), then up -> phase 3 (stamped by tick()).
+  void cloud_connected(bool c) {
+    if (this->onboard_phase_ == 1 && !c)
+      this->onboard_phase_ = 2;
+    else if (this->onboard_phase_ == 2 && c)
+      this->onboard_phase_ = 3;
+  }
+  bool onboarding_cloud() const { return this->onboard_phase_ >= 3; }
+  // T1: accepted Script.Start via MQTT; counts once the old session was seen down after (1)
+  // (phase 2-4: it can only come from the new session). Returns true if this call took the
+  // trigger and the auto-off can act (on_demand, not ONBOARDING_OFF): the proxy's log label.
+  bool note_script_start() {
+    if (this->onboard_phase_ < 2 || this->onboard_phase_ > 4)
+      return false;
+    this->onboard_phase_ = 5;
+    return this->on_demand_ && this->onboard_ms_ != ONBOARDING_OFF;
   }
 
   // Once per loop. active: esp32_ble is_active(); clients: connected BLE
@@ -200,6 +243,7 @@ class BleDemand {
         if (!active) {  // disabled by someone else: adopt it
           this->state_ = BleState::OFF;
           this->wanted_ = false;
+          this->end_onboarding_();  // Task 10
           return BleCmd::NONE;
         }
         if (clients > 0)
@@ -210,6 +254,25 @@ class BleDemand {
           this->wanted_ = false;
           this->auto_off_ = true;
         }
+        // PLAN_B4 Task 10: onboarding auto-off (after the ble_timeout check: its reason wins a tie).
+        if (this->wanted_ && this->on_demand_ && this->onboard_ms_ != ONBOARDING_OFF) {
+          if (this->onboard_phase_ == 3) {  // cloud reached: fallback timer starts
+            this->onboard_phase_ = 4;
+            this->onboard_since_ = now;
+          }
+          if (this->onboard_phase_ == 4 && now - this->onboard_since_ >= ONBOARDING_FALLBACK_MS) {
+            this->onboard_phase_ = 7;  // T2
+            this->onboard_since_ = now;
+          }
+          if (this->onboard_phase_ == 5) {  // T1
+            this->onboard_phase_ = 6;
+            this->onboard_since_ = now;
+          }
+          if ((this->onboard_phase_ == 6 || this->onboard_phase_ == 7) && now - this->onboard_since_ >= this->onboard_ms_) {
+            this->wanted_ = false;
+            this->onboard_off_ = static_cast<uint8_t>(this->onboard_phase_ == 6 ? OnboardOff::SCRIPT : OnboardOff::FALLBACK);
+          }
+        }
         if (!this->wanted_) {
           if (this->restart_off_ && clients > 0) {
             // PLAN_B4 Task 5e: disabling the stack with a connection open hangs it (task WDT):
@@ -217,6 +280,7 @@ class BleDemand {
             this->restart_pending_ = true;
             return BleCmd::RESTART_OFF;
           }
+          this->end_onboarding_();  // Task 10: the BLE session ends
           this->state_ = BleState::STOPPING;
           this->stop_start_ = now;
           return BleCmd::BEGIN_STOP;
@@ -289,13 +353,34 @@ class BleDemand {
     this->auto_off_ = false;
     return v;
   }
+  // PLAN_B4 Task 10: reason once after the onboarding auto-off was decided (for the log line); reading clears it.
+  OnboardOff take_onboarding_off() {
+    const auto v = static_cast<OnboardOff>(this->onboard_off_);
+    this->onboard_off_ = 0;
+    return v;
+  }
+  bool onboarding_off_pending() const { return this->onboard_off_ != 0; }  // PLAN_B4 Task 10
   // Milliseconds until auto-off; 0 if none is pending (not ON, always mode,
   // timeout 0). While a client is connected it stays at the full timeout.
+  // Task 10: the smaller of the ble_timeout and the onboarding remainder (while waiting for T1/T2: the T2 bound).
   uint32_t remaining_ms(uint32_t now) const {
-    if (this->state_ != BleState::ON || !this->on_demand_ || this->timeout_ms_ == 0 || !this->wanted_)
+    if (this->state_ != BleState::ON || !this->on_demand_ || !this->wanted_)
       return 0;
-    const uint32_t idle = now - this->idle_since_;
-    return idle >= this->timeout_ms_ ? 0 : this->timeout_ms_ - idle;
+    uint32_t r = 0;
+    bool any = false;
+    if (this->timeout_ms_ != 0) {
+      const uint32_t idle = now - this->idle_since_;
+      r = idle >= this->timeout_ms_ ? 0 : this->timeout_ms_ - idle;
+      any = true;
+    }
+    const uint8_t ph = this->onboard_phase_;
+    if (this->onboard_ms_ != ONBOARDING_OFF && (ph == 4 || ph == 6 || ph == 7)) {  // PLAN_B4 Task 10
+      const uint32_t total = (ph == 4 ? ONBOARDING_FALLBACK_MS : 0) + this->onboard_ms_;
+      const uint32_t el = now - this->onboard_since_;
+      const uint32_t o = el >= total ? 0 : total - el;
+      r = (!any || o < r) ? o : r;
+    }
+    return r;
   }
 
   static const char *state_str(BleState s) {
@@ -321,6 +406,8 @@ class BleDemand {
       this->seen_client_ = true;
     }
   }
+  // PLAN_B4 Task 10: the BLE session ends (stack leaves ON).
+  void end_onboarding_() { this->onboard_phase_ = 0; }
 
   BleState state_{BleState::OFF};
   bool on_demand_{false};
@@ -335,11 +422,15 @@ class BleDemand {
   bool boot_only_{false};        // Task 5d: every runtime switch-on restarts (BLE starts only at boot)
   bool restart_off_{false};      // Task 5e: a switch-off with a connected client restarts (RESTART_OFF)
   bool seen_client_{false};      // Task 5e: a client was seen in this boot (last_client_at_ valid)
+  uint8_t onboard_phase_{0};  // Task 10: 0 none .. 7, see the phase list in the plan / note_script_start()
+  uint8_t onboard_off_{0};    // Task 10: OnboardOff of a decided onboarding auto-off (take_onboarding_off)
   uint32_t timeout_ms_{0};
   uint32_t idle_since_{0};
   uint32_t stop_start_{0};
   uint32_t start_at_{0};    // tick of our last ENABLE
   uint32_t disable_at_{0};  // tick of our last DISABLE
+  uint32_t onboard_ms_{ONBOARDING_OFF};  // Task 10: delay after the trigger; ONBOARDING_OFF = disabled
+  uint32_t onboard_since_{0};            // Task 10: tick of the edge (phase 4) or of the trigger (6/7)
   uint32_t last_client_at_{0};  // Task 5e: tick a client was last seen (ON / STOPPING / transitions to ON)
 };
 

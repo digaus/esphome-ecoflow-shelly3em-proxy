@@ -204,6 +204,22 @@ int main() {
     CHECK(!mqtt_status_connected(R"({"id":0,"error":{"code":-114,"message":"x"}})").has_value());
     CHECK(!mqtt_status_connected("").has_value());
 
+    // PLAN_B4 Task 10: rpc_accepted (request method, case-insensitive, + success envelope)
+    CHECK(rpc_accepted(R"({"id":1,"method":"MQTT.SetConfig","params":{"config":{"server":"a:1"}}})",
+                       R"({"id":1,"src":"x","result":{"restart_required":true}})", "mqtt.setconfig"));
+    CHECK(rpc_accepted(R"({"id":1,"method":"mqtt.setconfig","params":{}})",
+                       R"({"id":1,"src":"x","result":{"restart_required":true}})", "mqtt.setconfig"));
+    CHECK(rpc_accepted(R"({"id":7,"src":"c","method":"Script.Start","params":{"id":1}})",
+                       R"({"id":7,"src":"x","result":{"was_running":false}})", "script.start"));
+    CHECK(!rpc_accepted(R"({"id":7,"method":"Script.Start","params":{"id":2}})",
+                        R"({"id":7,"src":"x","error":{"code":-105,"message":"x"}})", "script.start"));
+    CHECK(!rpc_accepted(R"({"id":1,"method":"MQTT.SetConfig","params":{}})",
+                        R"({"id":1,"src":"x","error":{"code":-103,"message":"bad"}})", "mqtt.setconfig"));
+    CHECK(!rpc_accepted(R"({"id":1,"method":"MQTT.GetConfig"})", R"({"id":1,"src":"x","result":{"server":"a"}})",
+                        "mqtt.setconfig"));
+    CHECK(!rpc_accepted(R"({"id":1,"method":"Script.Stop"})", R"({"id":1,"src":"x","result":{}})", "script.start"));
+    CHECK(!rpc_accepted(R"({"id":1,"method":"MQTT.SetConfig"})", "", "mqtt.setconfig"));
+
     // --- install_ca_and_rewrite (fake transport) ---
     const std::string bundle = "AAAAABBBBBCC";  // 12 bytes, chunk 5 -> 3 pieces
     auto run = [&](std::function<std::string(int, const std::string &)> answer, bool *ok,

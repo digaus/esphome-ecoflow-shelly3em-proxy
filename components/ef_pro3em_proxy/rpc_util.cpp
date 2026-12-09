@@ -426,4 +426,11 @@ std::optional<bool> mqtt_status_connected(const std::string &resp) {
   return std::nullopt;
 }
 
+bool rpc_accepted(const std::string &req, const std::string &resp, const char *method_lc) {
+  if (to_lower(extract_method(req)) != method_lc)
+    return false;
+  auto res = extract_raw_value(resp, "result");
+  return res && !res->empty() && res->front() == '{';
+}
+
 }  // namespace esphome::ef_pro3em_proxy

@@ -134,6 +134,11 @@ void EfPro3emProxy::setup() {
     esp32_ble::global_ble->disable();
     ESP_LOGI(TAG, "BLE on demand: off until switched on (auto-off after %u s without a client, 0 = never)",
              (unsigned) (this->ble_timeout_ / 1000));
+#ifdef USE_EF_RPC_BACKEND
+    if (this->backend_ != nullptr && this->ble_demand_.onboarding_timeout() != BleDemand::ONBOARDING_OFF)
+      ESP_LOGI(TAG, "BLE on demand: off %u s after onboarding (cloud Script.Start via MQTT or 30 s after the cloud connected)",
+               (unsigned) (this->ble_demand_.onboarding_timeout() / 1000));
+#endif
   }
   // PLAN_B4 Task 5b: the previous boot restarted for memory -> BLE on as if switched
   // on. The first loop's heap guard decides; a refusal there is final (loop protection,
@@ -538,6 +543,15 @@ void EfPro3emProxy::dump_config() {
                 this->ble_mode_ == BleMode::ON_DEMAND ? "on_demand" : "always", (unsigned) (this->ble_timeout_ / 1000),
                 this->ble_state());
 #ifdef USE_EF_RPC_BACKEND
+  if (this->backend_ != nullptr) {  // PLAN_B4 Task 10
+    if (this->ble_demand_.onboarding_timeout() == BleDemand::ONBOARDING_OFF) {
+      ESP_LOGCONFIG(TAG, "  BLE off after onboarding: disabled");
+    } else {
+      ESP_LOGCONFIG(TAG, "  BLE off after onboarding: %u s after the trigger%s",
+                    (unsigned) (this->ble_demand_.onboarding_timeout() / 1000),
+                    this->ble_mode_ == BleMode::ON_DEMAND ? "" : " (no effect: ble_mode always)");
+    }
+  }
   ESP_LOGCONFIG(TAG, "  backend: %s", this->backend_ != nullptr ? this->backend_->backend_name() : "forward");
 #endif
 #ifdef USE_EF_LAN_RPC
@@ -748,7 +762,15 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
 #ifdef USE_EF_RPC_BACKEND
   if (this->backend_ != nullptr) {
     // Virtual meter: the whole answer is built synchronously, nothing is forwarded.
-    this->route_response_(origin, this->dispatch_sync(req_json));
+    std::string resp = this->dispatch_sync(req_json);
+    // PLAN_B4 Task 10: (1) of the onboarding auto-off: an accepted MQTT.SetConfig over BLE that leaves a
+    // broker stored. The same request over HTTP / WS / MQTT does not count.
+    if (origin.transport == RpcTransport::BLE && rpc_accepted(req_json, resp, "mqtt.setconfig") &&
+        this->backend_->cloud_server_set()) {
+      this->ble_demand_.note_onboarding_config();
+      ESP_LOGD(TAG, "  -> cloud broker stored over BLE (BLE turns off after the cloud's Script.Start)");
+    }
+    this->route_response_(origin, std::move(resp));
     return;
   }
 #endif
@@ -851,6 +873,11 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
 // and WS via dispatch_() and RPC received over MQTT (PLAN_B4: dispatch_sync ->
 // inject_dst(resp, src) -> publish to <src>/rpc). Base method names are matched
 // case-insensitively here; the forward path keeps its existing comparisons.
+void EfPro3emProxy::note_cloud_script_start() {
+  const bool trigger = this->ble_demand_.note_script_start();
+  ESP_LOGD(TAG, "Cloud Script.Start via MQTT%s", trigger ? " (onboarding auto-off trigger)" : "");
+}
+
 std::string EfPro3emProxy::dispatch_sync(const std::string &req_json) {
   const std::string method = extract_method(req_json);
   const std::string id_tok = extract_id_token(req_json);
@@ -1072,6 +1099,21 @@ void EfPro3emProxy::request_ble(bool on) {
   this->ble_demand_.request(on);
 }
 
+// PLAN_B4 Task 10: one INFO line naming the reason, before the stop / restart lines (only virtual-meter builds can get a reason).
+void EfPro3emProxy::log_onboarding_off_() {
+  const OnboardOff why = this->ble_demand_.take_onboarding_off();
+#ifdef USE_EF_RPC_BACKEND
+  const unsigned d = (unsigned) (this->ble_demand_.onboarding_timeout() / 1000);
+  if (why == OnboardOff::SCRIPT)
+    ESP_LOGI(TAG, "BLE auto-off: onboarding done (Script.Start via MQTT after MQTT.SetConfig over BLE, delay %u s)", d);
+  else if (why == OnboardOff::FALLBACK)
+    ESP_LOGI(TAG, "BLE auto-off: onboarding done (no Script.Start within 30 s after the cloud connected; "
+                  "MQTT.SetConfig over BLE, delay %u s)", d);
+#else
+  (void) why;
+#endif
+}
+
 uint32_t EfPro3emProxy::ble_off_in_s() const { return (this->ble_demand_.remaining_ms(millis()) + 999) / 1000; }
 
 void EfPro3emProxy::ble_demand_tick_() {
@@ -1097,6 +1139,10 @@ void EfPro3emProxy::ble_demand_tick_() {
   const bool active = ble->is_active();
   const uint8_t clients = (active && this->server_ != nullptr) ? this->server_->get_client_count() : 0;
   const uint32_t block = this->ble_demand_.enable_due(active) ? largest_internal_block() : UINT32_MAX;
+#ifdef USE_EF_RPC_BACKEND
+  // PLAN_B4 Task 10: (2) of the onboarding auto-off (false without a backend / mqtt_client:).
+  this->ble_demand_.cloud_connected(this->backend_ != nullptr && this->backend_->cloud_connected());
+#endif
   switch (this->ble_demand_.tick(now, active, clients, block)) {
     case BleCmd::ENABLE:
       ESP_LOGI(TAG, "BLE on (heap: free %u B, max block %u B, min free %u B; enable needs a block >= %u B)",
@@ -1169,6 +1215,7 @@ void EfPro3emProxy::ble_demand_tick_() {
       this->set_timeout("ble_mem_restart", BLE_RESTART_DELAY_MS, []() { App.safe_reboot(); });
       break;
     case BleCmd::RESTART_OFF:
+      this->log_onboarding_off_();  // PLAN_B4 Task 10
       // PLAN_B4 Task 5e: no advertising release, no client close, no disable(): the restart does it.
       ESP_LOGW(TAG,
                "BLE off: %u BLE client(s) connected; disabling the BLE stack with a connection open hangs it (task "
@@ -1178,9 +1225,11 @@ void EfPro3emProxy::ble_demand_tick_() {
       this->set_timeout("ble_mem_restart", BLE_RESTART_DELAY_MS, []() { App.safe_reboot(); });
       break;
     case BleCmd::BEGIN_STOP: {
+      const bool onboarding = this->ble_demand_.onboarding_off_pending();  // PLAN_B4 Task 10
+      this->log_onboarding_off_();
       if (this->ble_demand_.take_auto_off()) {
         ESP_LOGI(TAG, "BLE auto-off: no client for %u s", (unsigned) (this->ble_timeout_ / 1000));
-      } else {
+      } else if (!onboarding) {
         ESP_LOGI(TAG, "BLE off requested");
       }
       this->release_advertising_();
