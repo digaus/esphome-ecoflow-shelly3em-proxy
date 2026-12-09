@@ -1803,10 +1803,12 @@ void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
 #ifndef USE_EF_RPC_BACKEND
     // PLAN_C1: a meter may announce several IPv4s (Ethernet + WiFi) in varying order;
     // the selected target keeps its IP while it is among them (no flip, no NVS write).
+    // Only while the target is healthy: a lost/suspect target may move to the first IPv4.
     {
       std::vector<std::string> ips;
       append_ipv4s(r->addr, ips);
-      ip = pick_target_ip(ips, instance == this->target_instance_ ? this->target_ip_ : std::string());
+      const bool keep = instance == this->target_instance_ && !this->target_lost_ && !this->target_suspect_;
+      ip = pick_target_ip(ips, keep ? this->target_ip_ : std::string());
     }
 #else
     for (mdns_ip_addr_t *a = r->addr; a != nullptr; a = a->next) {
@@ -2013,9 +2015,9 @@ void EfPro3emProxy::poll_fast_query_() {
   if (results != nullptr)
     mdns_query_results_free(results);
   const std::string &instance = this->fast_target_;
-  // Keep the target IP while the meter still announces it (dual-homed meter, see browse).
-  const std::string ip =
-      pick_target_ip(ips, instance == this->target_instance_ ? this->target_ip_ : std::string());
+  // Keep the target IP while the meter still announces it and the target is healthy (see browse).
+  const bool keep = instance == this->target_instance_ && !this->target_lost_ && !this->target_suspect_;
+  const std::string ip = pick_target_ip(ips, keep ? this->target_ip_ : std::string());
   const FastStep step = this->fast_.step();
   if (step == FastStep::SRV) {
     if (this->fast_.srv_done(!ip.empty(), !host.empty()) == FastStep::A) {
