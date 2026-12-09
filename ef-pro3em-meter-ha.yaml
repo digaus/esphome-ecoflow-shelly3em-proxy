@@ -111,10 +111,12 @@ ef_pro3em_meter:
       power: ha_power_l2
     phase_c:
       power: ha_power_l3
+    # energy: ha_energy_import          # optional: installation total counters (Wh/kWh), split equally; not with per-phase energy
     # update_interval: 1s  # re-publish period; a power change publishes after 100 ms
     #
-    # Single total-power sensor instead (all power on phase a, b/c 0 W):
+    # Single total-power sensor instead (split equally onto a/b/c; `total_split: phase_a` = all on phase a):
     # total_power: ha_power_total
+    # total_split: equal               # equal | phase_a
     # voltage: ha_voltage                # optional, used for all phases
     # frequency: ha_frequency            # optional
     # energy: ha_energy_import           # optional, Wh or kWh

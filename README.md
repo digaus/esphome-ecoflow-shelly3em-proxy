@@ -106,7 +106,7 @@ switch:
 | `ef_app` | `Pro3EMEF` | EFPEM app string. |
 | `lan_mode` | `direct` | `direct`: no LAN server, identical to earlier versions. `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP, see *LAN RPC interface*. |
 | `rpc_port` | `80` | Port of the Shelly RPC server (`proxy` only). |
-| `notify_interval` | `1s` | How often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). |
+| `notify_interval` | `1s` (forward) | Forward mode: how often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). Virtual meter: optional minimum cadence (1s–300s); `NotifyStatus` is sent when the values change (at most once per second) and when a client identifies itself; absent = only on change. |
 | `ble_mode` | `on_demand` | `on_demand`: the BLE stack is off after boot; turn it on with the BLE switch (needed for EcoFlow onboarding); it turns itself off after `ble_timeout` (the virtual meter with cloud MQTT also about 5 s after onboarding, `ble_onboarding_auto_off`). `always`: BLE on from boot, no auto-off (behaviour before this option existed); cannot be combined with `esp32_ble: enable_on_boot: false` (config error). `on_demand` requires `switch: - platform: ef_pro3em_proxy`. |
 | `ble_timeout` | `10min` | `on_demand` only: BLE turns off this long after it was switched on or after the last BLE client disconnected; never while a client is connected. `0s` = never; otherwise 10s – 24h. |
 | `ble_onboarding_auto_off` | `true` | `on_demand` with the virtual meter and `mqtt_client:` only: switch BLE off once the EcoFlow cloud has finished onboarding, i.e. after the app stored the cloud broker over BLE (`MQTT.SetConfig`), the cloud connection came up and the cloud sent `Script.Start` (or 30 s after the cloud connected without it). If the app is still connected over BLE, the ESP restarts once and comes up with BLE off. No effect with `ble_mode: always` or the forwarding proxy. `false` = only `ble_timeout` / the switch. |
@@ -224,7 +224,7 @@ Afterwards the web UI is at `http://<esp>:8080/`; any other `GET` on port 80
 | `POST /rpc` | Body = JSON-RPC frame (max 4096 bytes). Answer `200` with the full frame `{"id":…,"src":"<ef id>","result":…}` or `…"error":…}`. `400` empty body, `413` body too large, `408` body not received within ~3–5 s. |
 | `GET /rpc/<Method>?k=v&…` | Query parameters become `params` (JSON literals such as numbers, `true`/`false`/`null`, `{…}`, `[…]`, `"…"` are taken as-is, everything else as string). Answer `200` with only the `result` value; on an RPC error the `error` object with status `500` (the exact status a real Shelly uses is not documented and not yet confirmed on a device). |
 | `GET /shelly` | Device info, same content as the `Shelly.GetDeviceInfo` result. |
-| `ws://<esp>/rpc` | WebSocket, one JSON-RPC frame per text message. Clients send `"src":"<client id>"`; answers carry `"dst":"<client id>"`. After a client has sent at least one frame with `src`, it gets `NotifyStatus` frames (`{"src":"<ef id>","dst":…,"method":"NotifyStatus","params":{"ts":…,"em:0":{…},"emdata:0":{…}}}`) every `notify_interval`. A plain `GET /rpc` without WebSocket upgrade gets `400` (`WebSocket upgrade required`). Binary and fragmented messages close the session, as does a frame that is not fully received within ~3 s. PING is answered; unsolicited PONG is ignored. |
+| `ws://<esp>/rpc` | WebSocket, one JSON-RPC frame per text message. Clients send `"src":"<client id>"`; answers carry `"dst":"<client id>"`. After a client has sent at least one frame with `src`, it gets `NotifyStatus` frames (`{"src":"<ef id>","dst":…,"method":"NotifyStatus","params":{"ts":…,"em:0":{…},"emdata:0":{…}}}`) every `notify_interval` (forward mode) / when the values change, at most once per second (virtual meter, see `notify_interval`). A plain `GET /rpc` without WebSocket upgrade gets `400` (`WebSocket upgrade required`). Binary and fragmented messages close the session, as does a frame that is not fully received within ~3 s. PING is answered; unsolicited PONG is ignored. |
 
 For all RPC endpoints the ESP answers `503` (`{"code":-114,"message":"proxy busy"}`)
 when its request queue is full and `504` (`"proxy timeout"`) when no answer
@@ -271,9 +271,14 @@ ESP can connect to the EcoFlow cloud itself (`mqtt_client:`, see below).
 
 **Cloud MQTT (`mqtt_client:`):** with the `mqtt_client:` sub-block the ESP
 connects to the broker the EcoFlow app stores via `MQTT.SetConfig` (EcoFlow
-cloud), answers the cloud's RPC on `<prefix>/rpc` and publishes `em:0` (every
-`em_notify_interval`, default 1 s, range 1–15 s), `emdata:0` and the per-minute
-data record. If the cloud throttles or disconnects, raise `em_notify_interval`.
+cloud), answers the cloud's RPC on `<prefix>/rpc` and publishes `em:0` whenever
+its values change (at most once per second; optional `em_notify_interval:
+1s`–`300s` = send at least that often without a change, default off),
+`emdata:0` and the per-minute data record. A source whose values change all the
+time (e.g. Gen1 polling) still produces about one `em:0` per second. If the
+meter looks offline in the EcoFlow app while the values are constant, set
+`em_notify_interval: 15s` (about the rate of a real meter);
+`em_notify_interval: 1s` restores the old fixed 1 Hz stream.
 The "Cloud MQTT" text sensor shows the connection state. Settings are applied
 live (`Shelly.Reboot` stays ignored). Whether EcoFlow accepts the virtual meter
 is not verified yet. The sub-block configures with every data source; heap was
@@ -369,6 +374,11 @@ the notifications resume at once. With `ble_timeout: 0s` and
 notifications are skipped (log warning `… skipped for low memory`) instead of
 crashing the ESP.
 
+**Behaviour changes in this version:** `em:0` to the cloud and `NotifyStatus`
+to WebSocket clients are sent when the values change (restore the old 1 Hz
+stream with `em_notify_interval: 1s` / `notify_interval: 1s`); a `total_power`
+sensor is split equally onto the phases (restore with `total_split: phase_a`).
+
 ### Data source: ESPHome / Home Assistant sensors (`sensors:`)
 
 Any ESPHome sensor can feed the virtual meter, including Home Assistant
@@ -384,7 +394,10 @@ ef_pro3em_meter:
 
 Only one total-power sensor? Use `total_power: <id>` instead of the phase
 blocks (optional `voltage`, `frequency`, `energy`, `energy_returned` next to
-it). All power is then reported on phase a, phases b and c show 0 W.
+it). Power and energy are split equally onto phases a, b and c
+(`total_split: equal`, the default; currents and power factors follow from the
+share). `total_split: phase_a` puts everything on phase a (b and c 0 W) — the
+behaviour before this version.
 
 | Value | Accepted `unit_of_measurement` of the referenced sensor |
 |-------|---------------------------------------------------------|
@@ -401,6 +414,21 @@ it). All power is then reported on phase a, phases b and c show 0 W.
   sign, add `filters: - multiply: -1` to it.
 - `energy` must be set for all three phases or none. Without energy sensors,
   `EMData.GetStatus` answers with an error. A missing `energy_returned` counts as 0.
+- Only installation-wide energy counters (e.g. grid import/export of a smart
+  meter)? With the phase blocks, put `energy` / `energy_returned` at the
+  `sensors:` level instead of into the phase blocks; they are split equally
+  onto the three phases (the totals stay exact, the per-phase split is an
+  approximation). Per-phase and sensors-level energy cannot be combined.
+
+  ```yaml
+  ef_pro3em_meter:
+    sensors:
+      phase_a: {power: ha_power_l1}
+      phase_b: {power: ha_power_l2}
+      phase_c: {power: ha_power_l3}
+      energy: ha_energy_import            # Wh or kWh, installation total
+      energy_returned: ha_energy_export   # optional
+  ```
 - **Publishing:** a power change is published 100 ms after it arrives (so the
   three phases of one Home Assistant update land in one sample). Unchanged
   values are re-published every `update_interval` (default `1s`, 200 ms–10 s,
