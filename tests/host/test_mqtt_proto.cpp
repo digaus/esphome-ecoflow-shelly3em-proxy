@@ -2,8 +2,10 @@
 // builders. Expected strings are copied from docs/research/capture/capture.jsonl.
 // Build + run: see PLAN_B4 V1.
 #include "em_model.h"
+#include "em_cadence.h"
 #include "mqtt_proto.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -37,6 +39,61 @@ static PhaseOut ph(float p, float s, float i, float f, float pf, float v) {
   o.pf = pf;
   o.voltage = v;
   return o;
+}
+
+// PLAN_B5: simulates MqttClientLink::em_tick_() with a 16 ms loop. Session up at t0
+// (NotifyFullStatus pending, carries the placeholder em:0), first sample at t0 + first_ms,
+// values(rel_ms) from then on. Counts the em:0 NotifyStatus frames (not the full status).
+struct EmSim {
+  int em = 0;
+  uint32_t first_rel = 0, min_gap = UINT32_MAX, max_gap = 0;
+};
+static EmSim sim_em(uint32_t t0, uint32_t dur_ms, uint32_t min_cadence, uint32_t first_ms, EmOut (*values)(uint32_t)) {
+  EmSim r;
+  esphome::ef_pro3em_proxy::EmCadence c;
+  bool full = true, have_last = false;
+  uint32_t last = 0;
+  for (uint32_t rel = 0; rel <= dur_ms; rel += 16) {
+    const uint32_t now = t0 + rel;  // wraps when t0 is close to UINT32_MAX
+    const bool valid = rel >= first_ms;
+    const EmOut e = valid ? values(rel) : stale_zero(EmOut{}, DeriveOpts{});
+    const uint32_t fp = em_fingerprint(e);
+    const EmAction a = em_action(true, valid, false, full, c.due(now, fp, min_cadence));
+    if (a == EmAction::FULL_STATUS) {
+      full = false;
+      c.mark_sent(now, fp);
+    } else if (a == EmAction::EM) {
+      c.mark_sent(now, fp);
+      if (r.em == 0)
+        r.first_rel = rel;
+      r.em++;
+      if (have_last) {
+        const uint32_t g = now - last;
+        r.min_gap = g < r.min_gap ? g : r.min_gap;
+        r.max_gap = g > r.max_gap ? g : r.max_gap;
+      }
+      have_last = true;
+      last = now;
+    }
+  }
+  return r;
+}
+static EmOut em_const(uint32_t) {
+  SampleIn s;
+  s.ph[0].power = 500.0f;
+  s.ph[1].power = -200.0f;
+  s.ph[2].power = 0.0f;
+  return derive_em(s, DeriveOpts{});
+}
+static EmOut em_ramp(uint32_t rel) {  // a new power value every 100 ms
+  SampleIn s;
+  s.ph[0].power = static_cast<float>(rel / 100);
+  s.ph[1].power = 0.0f;
+  s.ph[2].power = 0.0f;
+  return derive_em(s, DeriveOpts{});
+}
+static EmOut em_stale_at_30s(uint32_t rel) {
+  return rel < 30000 ? em_const(rel) : stale_zero(em_const(rel), DeriveOpts{});
 }
 
 int main() {
@@ -287,38 +344,47 @@ int main() {
     CHECK(p == frame);
   }
 
-  // --- em:0 cadence (D1, Human decision 2026-12-07): fixed period, no value threshold ---
-  {
-    CHECK(EM_NOTIFY_INTERVAL_DEFAULT_MS == 1000);
-    CHECK(!em_notify_due(999, EM_NOTIFY_INTERVAL_DEFAULT_MS));
-    CHECK(em_notify_due(1000, EM_NOTIFY_INTERVAL_DEFAULT_MS));
-    CHECK(em_notify_due(1016, EM_NOTIFY_INTERVAL_DEFAULT_MS));  // one loop late
-    CHECK(!em_notify_due(14999, 15000));                        // YAML maximum
-    CHECK(em_notify_due(15000, 15000));
-    // millis() wrap between two publishes: the unsigned difference stays correct
-    const uint32_t last = 0xFFFFFE00u;
-    CHECK(em_notify_due(static_cast<uint32_t>(0x000001F0u - last), 1000));   // 1008 ms later
-    CHECK(!em_notify_due(static_cast<uint32_t>(0x00000100u - last), 1000));  // 768 ms later
-  }
-
-  // --- PLAN_B4 Task 5b: em_action (BLE quiet, held-back NotifyFullStatus, cadence) ---
+  // --- PLAN_B5: em_action (BLE quiet, held-back NotifyFullStatus, change-driven em:0) ---
   {
     // no session / rpc_ntf off: nothing, whatever else holds
-    CHECK(em_action(false, true, false, true, 5000, 1000) == EmAction::NONE);
+    CHECK(em_action(false, true, false, true, true) == EmAction::NONE);
     // BLE in use: nothing, also no pending NotifyFullStatus and no due em:0
-    CHECK(em_action(true, true, true, true, 5000, 1000) == EmAction::NONE);
-    CHECK(em_action(true, true, true, false, 5000, 1000) == EmAction::NONE);
-    // pending NotifyFullStatus first, also before the first sample (as at connect)
-    CHECK(em_action(true, false, false, true, 0, 1000) == EmAction::FULL_STATUS);
-    CHECK(em_action(true, true, false, true, 5000, 1000) == EmAction::FULL_STATUS);
-    // em:0 only with a sample and when due (boundary as em_notify_due)
-    CHECK(em_action(true, false, false, false, 5000, 1000) == EmAction::NONE);
-    CHECK(em_action(true, true, false, false, 999, 1000) == EmAction::NONE);
-    CHECK(em_action(true, true, false, false, 1000, 1000) == EmAction::EM);
-    // BLE goes off: the held-back NotifyFullStatus goes out, the em:0 stream follows
-    CHECK(em_action(true, true, true, true, 60000, 1000) == EmAction::NONE);
-    CHECK(em_action(true, true, false, true, 60000, 1000) == EmAction::FULL_STATUS);
-    CHECK(em_action(true, true, false, false, 1000, 1000) == EmAction::EM);
+    CHECK(em_action(true, true, true, true, true) == EmAction::NONE);
+    CHECK(em_action(true, true, true, false, true) == EmAction::NONE);
+    // pending NotifyFullStatus first, also before the first sample; not gated by the cadence
+    CHECK(em_action(true, false, false, true, false) == EmAction::FULL_STATUS);
+    CHECK(em_action(true, true, false, true, false) == EmAction::FULL_STATUS);
+    // em:0 only with a sample and when the cadence says due
+    CHECK(em_action(true, false, false, false, true) == EmAction::NONE);
+    CHECK(em_action(true, true, false, false, false) == EmAction::NONE);
+    CHECK(em_action(true, true, false, false, true) == EmAction::EM);
+  }
+
+  // --- PLAN_B5: link loop simulation (EmCadence + em_fingerprint + em_action, 16 ms loop) ---
+  {
+    // constant values, min cadence off: exactly one em:0 after the first sample (60 s)
+    EmSim r = sim_em(1000, 60000, 0, 200, em_const);
+    CHECK(r.em == 1);
+    CHECK(r.first_rel >= 1000);  // >= 1 s after the NotifyFullStatus at rel 0
+    // constant values, min cadence 5 s: 12 frames, every 5008 ms (first loop pass >= 5000 ms)
+    r = sim_em(1000, 60000, 5000, 200, em_const);
+    CHECK(r.em == 12);
+    CHECK(r.min_gap == 5008 && r.max_gap == 5008);
+    // min cadence 1 s = the old fixed 1 Hz stream
+    r = sim_em(1000, 60000, 1000, 200, em_const);
+    CHECK(r.em >= 58 && r.em <= 60);
+    CHECK(r.min_gap >= 1000 && r.max_gap <= 1016);
+    // values change every 100 ms: capped by the 1 s minimum gap
+    r = sim_em(1000, 60000, 0, 200, em_ramp);
+    CHECK(r.em >= 58 && r.em <= 60);
+    CHECK(r.min_gap >= 1000 && r.max_gap <= 1016);
+    // stale at 30 s with on_stale zero: one frame for the first sample, one for the stale view
+    r = sim_em(1000, 60000, 0, 200, em_stale_at_30s);
+    CHECK(r.em == 2);
+    // millis() wraps 30 s into the run: same result as without the wrap
+    r = sim_em(0xFFFFFFFFu - 30000u, 60000, 0, 200, em_ramp);
+    CHECK(r.em >= 58 && r.em <= 60);
+    CHECK(r.min_gap >= 1000 && r.max_gap <= 1016);
   }
 
   if (g_fail == 0)

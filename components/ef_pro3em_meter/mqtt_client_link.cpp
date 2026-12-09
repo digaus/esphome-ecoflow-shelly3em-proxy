@@ -60,7 +60,12 @@ void MqttClientLink::dump_config() {
   ESP_LOGCONFIG(TAG, "EcoFlow virtual meter MQTT client:");
   ESP_LOGCONFIG(TAG, "  allow_insecure_tls: %s (a stored password always uses the EcoFlow CA)",
                 YESNO(this->allow_insecure_));
-  ESP_LOGCONFIG(TAG, "  em_notify_interval: %u ms", (unsigned) this->em_notify_interval_ms_);
+  if (this->em_min_cadence_ms_ == 0)
+    ESP_LOGCONFIG(TAG, "  em:0: on change (min gap %u ms); em_notify_interval: off",
+                  (unsigned) ef_pro3em_proxy::EmCadence::MIN_GAP_MS);
+  else
+    ESP_LOGCONFIG(TAG, "  em:0: on change (min gap %u ms), at least every %u ms (em_notify_interval)",
+                  (unsigned) ef_pro3em_proxy::EmCadence::MIN_GAP_MS, (unsigned) this->em_min_cadence_ms_);
   ESP_LOGCONFIG(TAG, "  state: %s", this->state_text().c_str());
 }
 
@@ -374,8 +379,7 @@ void MqttClientLink::publish_(const std::string &topic, std::string payload, uin
 }
 
 // ===========================================================================
-// em:0 NotifyStatus at a fixed cadence (D1, Human decision 2026-12-07). Built in
-// Task 4, not as a stub, so the Task 5 gate measures the publish load (R6, F8).
+// em:0 NotifyStatus on change (PLAN_B5, Human decisions 2026-12-09; replaced the PLAN_B4 D1 fixed period).
 // ===========================================================================
 bool MqttClientLink::em_valid_() const {
   // B1: "no data" until the first accepted sample (current_em() serves placeholder
@@ -384,26 +388,55 @@ bool MqttClientLink::em_valid_() const {
 }
 
 void MqttClientLink::em_tick_(uint32_t now) {
-  // Every em_notify_interval_ms_ (default 1 s), also with unchanged values; no value
-  // threshold. current_em() applies the stale policy, so a stale timeout or
-  // mark_stale() shows up in the next em:0 without a sample. PLAN_B4 Task 5b: nothing
-  // while BLE is in use (em_action), and no frame on a heap that cannot hold it.
-  const EmAction a = em_action(this->notify_enabled_(), this->em_valid_(), this->em_quiet_(),
-                               this->full_status_pending_, now - this->last_em_pub_ms_, this->em_notify_interval_ms_);
+  // PLAN_B5: em:0 when its values (as printed, em_fingerprint) differ from the last sent
+  // ones, never sooner than EmCadence::MIN_GAP_MS after the last frame, and at least every
+  // em_notify_interval if set. current_em() applies the stale policy, so a stale timeout or
+  // mark_stale() with on_stale zero is a change (with on_stale hold it is not). PLAN_B4
+  // Task 5b: nothing while BLE is in use (em_action), no frame on a heap that cannot hold
+  // it (retried after the min gap, also without a change).
+  const bool notify = this->notify_enabled_();
+  const bool quiet = this->em_quiet_();
+  EmOut e{};
+  uint32_t fp = 0;
+  bool due = false;
+  if (notify && !quiet) {  // no fingerprint work without a session or while BLE quiets em (review NB5)
+    e = this->meter_->current_em();
+    fp = em_fingerprint(e);
+    due = this->em_cadence_.due(now, fp, this->em_min_cadence_ms_);
+  }
+  const EmAction a = em_action(notify, this->em_valid_(), quiet, this->full_status_pending_, due);
   if (a == EmAction::FULL_STATUS) {
-    this->full_status_pending_ = false;  // once per session; a skipped one is not retried (em:0 follows)
-    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block()))
+    // Pre-existing (PLAN_B4 Task 5b, unchanged by decision 5): a heap-skipped
+    // NotifyFullStatus is not retried; mark_skipped() below forces an em:0 after the gap.
+    this->full_status_pending_ = false;  // once per session
+    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block())) {
       this->publish_(this->topics_.events,
                      notify_full_status_frame(this->meter_->device_id(), this->topics_.events_dst,
                                               format_ts(this->unix_ms_()), this->meter_->shelly_status_result()),
                      1, false);
-    this->last_em_pub_ms_ = now;  // NotifyFullStatus carries em:0: the next em:0 follows one interval later
-  } else if (a == EmAction::EM) {
-    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block())) {
-      this->publish_em_(now, this->meter_->current_em());
+      this->em_cadence_.mark_sent(now, fp);  // NotifyFullStatus carries em:0 (same loop, same values)
+      this->note_em_frame_(now);
     } else {
-      this->last_em_pub_ms_ = now;  // next attempt one interval later
+      this->em_cadence_.mark_skipped(now);  // an em:0 follows after the min gap
     }
+  } else if (a == EmAction::EM) {
+    if (this->heap_guard_.allow(ef_pro3em_proxy::EfPro3emProxy::largest_internal_block()))
+      this->publish_em_(now, e, fp);
+    else
+      this->em_cadence_.mark_skipped(now);
+  }
+  if (now - this->em_stat_start_ >= 60000) {
+    if (notify) {
+      if (this->em_stat_n_ >= 2)
+        ESP_LOGD(TAG, "MQTT: em:0 frames in the last 60 s: %u (gap min %u ms, max %u ms)",
+                 (unsigned) this->em_stat_n_, (unsigned) this->em_stat_min_gap_, (unsigned) this->em_stat_max_gap_);
+      else
+        ESP_LOGD(TAG, "MQTT: em:0 frames in the last 60 s: %u", (unsigned) this->em_stat_n_);
+    }
+    this->em_stat_start_ = now;
+    this->em_stat_n_ = 0;
+    this->em_stat_min_gap_ = UINT32_MAX;
+    this->em_stat_max_gap_ = 0;
   }
   uint32_t n = 0, block = 0;
   if (this->heap_guard_.take_warn(now, &n, &block))
@@ -414,12 +447,26 @@ void MqttClientLink::em_tick_(uint32_t now) {
 
 bool MqttClientLink::em_quiet_() { return this->proxy_ != nullptr && this->proxy_->em_quiet(); }
 
-void MqttClientLink::publish_em_(uint32_t now, const EmOut &e) {
+void MqttClientLink::publish_em_(uint32_t now, const EmOut &e, uint32_t fp) {
   this->publish_(this->topics_.events,
                  notify_status_frame(this->meter_->device_id(), this->topics_.events_dst, format_ts(this->unix_ms_()),
                                      "em:0", em_notify_json(e)),
                  1, false);
-  this->last_em_pub_ms_ = now;
+  this->em_cadence_.mark_sent(now, fp);
+  this->note_em_frame_(now);
+}
+
+void MqttClientLink::note_em_frame_(uint32_t now) {
+  if (this->em_stat_has_last_) {
+    const uint32_t g = now - this->em_stat_last_;
+    if (g < this->em_stat_min_gap_)
+      this->em_stat_min_gap_ = g;
+    if (g > this->em_stat_max_gap_)
+      this->em_stat_max_gap_ = g;
+  }
+  this->em_stat_has_last_ = true;
+  this->em_stat_last_ = now;
+  this->em_stat_n_++;
 }
 
 // ===========================================================================
@@ -457,8 +504,8 @@ void MqttClientLink::on_message_(const std::string &topic, const std::string &pa
 
 void MqttClientLink::on_sample_() {
   // Every accepted sample, also unchanged re-publishes (B2 polls, B3 1 s heartbeat):
-  // the aggregate needs all of them. em:0 is time-driven (em_tick_(), D1), not
-  // sample-driven.
+  // the aggregate needs all of them. em:0 is decided in em_tick_() on every loop
+  // (PLAN_B5: on change), not per sample.
   // Rotate the minute window first, so a sample that arrives after :00 but before the
   // next loop() goes into the new minute, not the closing one.
   const uint32_t now = millis();
@@ -467,7 +514,7 @@ void MqttClientLink::on_sample_() {
 }
 
 void MqttClientLink::notify_tick_(uint32_t now) {
-  // 1) em:0 every em_notify_interval (D1; Task 4 code, unchanged).
+  // 1) em:0 on change, min gap 1 s, optional min cadence (PLAN_B5).
   this->em_tick_(now);
   // 2) emdata:0 + NotifyEvent data record once per minute (real meter: at :00, capture).
   this->minute_tick_(now);

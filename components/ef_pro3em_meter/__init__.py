@@ -66,11 +66,13 @@ MQTT_CLIENT_SCHEMA = cv.Schema(
         # Test builds only: allow ssl_ca "*" (no certificate check) while NO
         # password is stored. A stored password always forces the EcoFlow CA.
         cv.Optional(CONF_ALLOW_INSECURE_TLS, default=False): cv.boolean,
-        # em:0 NotifyStatus period (D1, Human decision 2026-12-07). Raise it if the
-        # EcoFlow broker throttles or disconnects at 1 s (R6).
-        cv.Optional(CONF_EM_NOTIFY_INTERVAL, default="1s"): cv.All(
+        # em:0 NotifyStatus minimum cadence (PLAN_B5, Human decisions 2026-12-09): em:0
+        # is sent when its values change, at most once per second; with this option also
+        # at least every em_notify_interval without a change (1s = the old fixed 1 Hz).
+        # Absent = only on change. Set e.g. 15s if the cloud treats silence as offline.
+        cv.Optional(CONF_EM_NOTIFY_INTERVAL): cv.All(
             cv.positive_time_period_milliseconds,
-            cv.Range(min=cv.TimePeriod(seconds=1), max=cv.TimePeriod(seconds=15)),
+            cv.Range(min=cv.TimePeriod(seconds=1), max=cv.TimePeriod(seconds=300)),
         ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
@@ -289,5 +291,6 @@ async def to_code(config):
         cg.add(link.set_meter(var))
         cg.add(link.set_proxy(proxy))
         cg.add(link.set_allow_insecure_tls(mc[CONF_ALLOW_INSECURE_TLS]))
-        cg.add(link.set_em_notify_interval(mc[CONF_EM_NOTIFY_INTERVAL]))
+        if CONF_EM_NOTIFY_INTERVAL in mc:
+            cg.add(link.set_em_notify_interval(mc[CONF_EM_NOTIFY_INTERVAL]))
         cg.add(var.set_mqtt_link(link))

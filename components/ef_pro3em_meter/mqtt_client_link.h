@@ -27,6 +27,7 @@
 
 #include "esphome/core/component.h"
 #include "esphome/components/ef_pro3em_proxy/ef_pro3em_proxy.h"
+#include "esphome/components/ef_pro3em_proxy/em_cadence.h"
 
 #include "ef_pro3em_meter.h"
 #include "minute_agg.h"
@@ -39,6 +40,7 @@
 #include <mqtt_client.h>
 
 #include <atomic>
+#include <cstdint>
 #include <string>
 
 namespace esphome::ef_pro3em_meter {
@@ -55,8 +57,8 @@ class MqttClientLink : public Component, public MqttLink {
   void set_meter(EfPro3emMeter *m) { this->meter_ = m; }
   void set_proxy(ef_pro3em_proxy::EfPro3emProxy *p) { this->proxy_ = p; }
   void set_allow_insecure_tls(bool v) { this->allow_insecure_ = v; }
-  // em:0 NotifyStatus period (D1; codegen validates 1-15 s, default 1 s).
-  void set_em_notify_interval(uint32_t ms) { this->em_notify_interval_ms_ = ms; }
+  // em:0 minimum cadence (PLAN_B5; codegen: em_notify_interval 1-300 s, absent = 0 = off).
+  void set_em_notify_interval(uint32_t ms) { this->em_min_cadence_ms_ = ms; }
 
   // ---- MqttLink ----
   // esp-mqtt's view, but false while WiFi is down (the TCP session is dead then even
@@ -113,7 +115,8 @@ class MqttClientLink : public Component, public MqttLink {
   void close_minute_(int64_t minute_start, int64_t unix_ms);                // Task 8
   void em_tick_(uint32_t now);                                             // Task 4 (D1)
   bool em_valid_() const;                                                  // Task 4 (D1)
-  void publish_em_(uint32_t now, const EmOut &e);                          // Task 4 (D1)
+  void publish_em_(uint32_t now, const EmOut &e, uint32_t fp);  // PLAN_B5
+  void note_em_frame_(uint32_t now);  // PLAN_B5: per-minute em:0 statistics
   bool em_quiet_();  // Task 5b: proxy_->em_quiet() (false without a proxy)
   const std::string &device_info_();                                       // Task 8
   bool wifi_up_() const;
@@ -144,8 +147,13 @@ class MqttClientLink : public Component, public MqttLink {
   std::string last_error_;
   uint32_t drop_log_at_{0};
   // notifications (em:0: Task 4, the rest: Task 8)
-  uint32_t em_notify_interval_ms_{EM_NOTIFY_INTERVAL_DEFAULT_MS};
-  uint32_t last_em_pub_ms_{0};  // last em:0 (NotifyStatus, or NotifyFullStatus at connect)
+  // PLAN_B5: em:0 on change (EmCadence, also marked by NotifyFullStatus), min cadence 0 = off
+  uint32_t em_min_cadence_ms_{0};
+  ef_pro3em_proxy::EmCadence em_cadence_;
+  // PLAN_B5: frames carrying em:0 (NotifyStatus em:0 + NotifyFullStatus) per 60 s, DEBUG log
+  uint32_t em_stat_start_{0}, em_stat_n_{0}, em_stat_last_{0};
+  uint32_t em_stat_min_gap_{UINT32_MAX}, em_stat_max_gap_{0};
+  bool em_stat_has_last_{false};
   bool full_status_pending_{false};       // Task 5b: this session's NotifyFullStatus not sent yet
   ef_pro3em_proxy::HeapGuard heap_guard_;  // Task 5b: periodic MQTT notifications (em:0, full status, Task 8)
   int64_t minute_{-1};        // start (unix s) of the aggregation minute; -1 = clock not synced yet

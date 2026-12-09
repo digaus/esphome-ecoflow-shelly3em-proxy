@@ -102,25 +102,24 @@ std::string notify_full_status_frame(const std::string &src, const std::string &
 std::string notify_event_frame(const std::string &src, const std::string &dst, const std::string &ts,
                                const std::string &events_array);
 
-// em:0 NotifyStatus cadence (PLAN_B4 D1, Human decision 2026-12-07): a fixed
-// period, YAML mqtt_client: em_notify_interval (default 1 s, validated 1-15 s in
-// __init__.py), also with unchanged values; no value threshold. The capture showed
-// ~15 s plus early sends at 4-16 s; a real meter sends more often (Human), the
-// exact trigger is unknown (protocol doc). Fallback if the cloud objects: raise
-// em_notify_interval (R6).
-static constexpr uint32_t EM_NOTIFY_INTERVAL_DEFAULT_MS = 1000;
-// True once ms_since_last (an unsigned millis() difference, wrap-safe) reached interval_ms.
-bool em_notify_due(uint32_t ms_since_last, uint32_t interval_ms);
+// em:0 NotifyStatus cadence (PLAN_B5, Human decisions 2026-12-09; replaces the PLAN_B4 D1
+// fixed period): em:0 is sent when its values differ from the last sent ones (any of the
+// 22 values as printed; a stale transition with on_stale zero is a change), never sooner
+// than EmCadence::MIN_GAP_MS (1 s) after the last one, and at least every
+// mqtt_client: em_notify_interval if set (minimum cadence, 1-300 s; absent = only on
+// change). The decision lives in ef_pro3em_proxy::EmCadence (em_cadence.h); em_due below
+// is its result. The capture showed ~15 s plus early sends at 4-16 s; the exact trigger
+// of a real meter is unknown (protocol doc).
 
-// PLAN_B4 Task 5b: what the periodic em path of the link publishes in this loop.
+// PLAN_B4 Task 5b / PLAN_B5: what the periodic em path of the link publishes in this loop.
 enum class EmAction : uint8_t { NONE, FULL_STATUS, EM };
 // notify: session up with rpc_ntf (notify_enabled_()); valid: the source delivered its
 // first sample (em_valid_()); quiet: BLE in use in ble_mode on_demand
 // (EfPro3emProxy::em_quiet()); full_pending: this session's NotifyFullStatus was not
-// sent yet (held back while quiet); since_ms / interval_ms: as em_notify_due().
+// sent yet (held back while quiet); em_due: EmCadence::due() for the current values.
 // Quiet or no session -> NONE; else a pending NotifyFullStatus first (also before the
-// first sample, as at connect); else em:0 when due and valid.
-EmAction em_action(bool notify, bool valid, bool quiet, bool full_pending, uint32_t since_ms, uint32_t interval_ms);
+// first sample, as at connect; not gated by the cadence); else em:0 when due and valid.
+EmAction em_action(bool notify, bool valid, bool quiet, bool full_pending, bool em_due);
 
 // Largest inbound MQTT message the link reassembles (ChunkAssembler limit; a cap
 // only: the buffer grows to the actual message size, so a typical ~1 KB frame costs

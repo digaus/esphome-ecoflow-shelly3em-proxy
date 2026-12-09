@@ -77,7 +77,7 @@ ef_pro3em_meter:
   # cloud). Without this block MQTT.GetStatus always reports connected:false.
   mqtt_client:
     id: virt_mqtt
-    # em_notify_interval: 1s      # em:0 NotifyStatus period, 1s-15s (raise if the cloud objects)
+    # em_notify_interval: 15s     # optional: em:0 at least this often (1s-300s); default: only on change
     # allow_insecure_tls: false   # test builds only, see README
 
 # Test feed: phase a imports 500 W, phase b exports 200 W, phase c idle;
