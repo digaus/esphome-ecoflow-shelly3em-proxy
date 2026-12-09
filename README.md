@@ -11,7 +11,12 @@ Bluetooth LE toward the EcoFlow app. It works in one of two modes:
 - **Forwarding (`ef_pro3em_proxy`):** the ESP transparently forwards the
   Shelly mOS RPC traffic to a **real** Shelly 3EM meter with `/rpc` (e.g.
   `Pro3EM`, `3EM Gen3`) over HTTP on your LAN. The real meter keeps its own
-  network config and is never touched.
+  network config and is never touched. With the default `lan_mode: direct`
+  the ESP is needed for onboarding only: it reports the real meter's IP, so
+  the storage then talks to the real meter itself (switching the ESP off
+  afterwards is untested). If the storage refuses the real meter, `lan_mode:
+  proxy` serves the meter under the EcoFlow identity on the ESP's own IP —
+  see [LAN RPC interface](#lan-rpc-interface-opt-in-lan_mode-proxy).
 - **Virtual meter (`ef_pro3em_meter`, preview):** the ESP **is** the meter. It
   serves its own values from Home Assistant / ESPHome sensors or a Shelly 3EM
   **Gen1**, and connects to the EcoFlow cloud itself. No real Pro3EM / 3EM
@@ -32,11 +37,13 @@ EcoFlow-branded meter.
 
 ```
  EcoFlow app  ──BLE (Shelly mOS RPC)──▶  ESP32 (this component)  ──HTTP /rpc──▶  real Shelly 3EM
+ EcoFlow (LAN) ──HTTP/WS /rpc──────────▶  real Shelly 3EM  (default lan_mode: direct, untested)
  EcoFlow (LAN) ──HTTP/WS /rpc──────────▶  ESP32 :80  (opt-in, lan_mode: proxy)
                                            │
                                            ├─ advertises as EcoFlowPro3EM-<MAC>
                                            ├─ answers Shelly.GetDeviceInfo locally (spoofed EFPEM identity)
-                                           ├─ stubs WiFi.SetConfig / WiFi.GetStatus locally
+                                           ├─ stubs WiFi.SetConfig locally
+                                           ├─ answers WiFi.GetStatus locally (direct: real meter's IP, proxy: ESP's IP)
                                            └─ forwards everything else to the real meter, rewriting its id back to the EF id
 ```
 
