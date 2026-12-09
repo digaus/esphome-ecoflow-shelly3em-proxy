@@ -39,7 +39,8 @@ touched.
   (up to 100 answers, depending on free memory) fills the select list. When
   mDNS reports a new address for the meter, the proxy follows it; if another
   Shelly device answers at the meter's old address (its answer names a
-  different device id), the proxy forwards nothing until it has found the
+  different device id), or the answer names no device id at all (e.g. a
+  router's web page), the proxy forwards nothing until it has found the
   meter again.
 - The selected target is **persisted to flash**, so after a reboot the proxy
   re-advertises the same EcoFlow identity the app already onboarded.

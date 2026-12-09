@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace esphome::ef_pro3em_proxy {
 
@@ -44,6 +45,13 @@ ProbeResult check_device_info(const std::string &resp, const std::string &instan
 // no "src" at all (unverified: not JSON, a non-Shelly host). False only if "src" equals
 // expected_id, or expected_id is empty (no target identity to compare against).
 bool answer_from_other_device(const std::string &resp, const std::string &expected_id);
+
+// IPv4 the selected target should use, from all IPv4s the meter announced in one mDNS
+// result (list order, browse or SRV/A query): current if it is among them (a meter with
+// two addresses, e.g. Ethernet + WiFi, keeps its target IP: no move, no NVS write), else
+// the first announced one; "" if none. Pass current = "" for a meter that is not the
+// selected target.
+std::string pick_target_ip(const std::vector<std::string> &announced, const std::string &current);
 
 // max_results for the full _shelly._tcp browse, from the free internal heap in bytes:
 // (free - BROWSE_HEAP_RESERVE) / BROWSE_RESULT_BYTES, clamped to

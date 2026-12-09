@@ -75,6 +75,18 @@ bool answer_from_other_device(const std::string &resp, const std::string &expect
   return src.empty() || to_lower(src) != to_lower(expected_id);
 }
 
+std::string pick_target_ip(const std::vector<std::string> &announced, const std::string &current) {
+  if (announced.empty())
+    return "";
+  if (!current.empty()) {
+    for (const std::string &ip : announced) {
+      if (ip == current)
+        return current;
+    }
+  }
+  return announced.front();
+}
+
 uint32_t browse_max_results(uint32_t free_internal) {
   if (free_internal <= BROWSE_HEAP_RESERVE)
     return BROWSE_MIN_RESULTS;

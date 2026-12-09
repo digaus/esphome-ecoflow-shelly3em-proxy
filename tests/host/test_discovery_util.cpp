@@ -126,6 +126,20 @@ int main() {
   // a string VALUE "src" inside the result does not count as the key
   CHECK(!answer_from_other_device("{\"id\":7,\"result\":{\"name\":\"src\"},\"src\":\"" + inst + "\"}", inst));
 
+  // --- pick_target_ip: keep the target IP if the meter still announces it ---
+  CHECK(pick_target_ip({}, "") == "");
+  CHECK(pick_target_ip({}, "192.168.1.10") == "");
+  CHECK(pick_target_ip({"192.168.1.10"}, "") == "192.168.1.10");
+  CHECK(pick_target_ip({"192.168.1.10"}, "192.168.1.10") == "192.168.1.10");
+  CHECK(pick_target_ip({"192.168.1.20"}, "192.168.1.10") == "192.168.1.20");  // moved (DHCP)
+  // dual-homed meter (Ethernet + WiFi), record order differs between rescans: no flip
+  CHECK(pick_target_ip({"192.168.1.20", "192.168.1.10"}, "192.168.1.10") == "192.168.1.10");
+  CHECK(pick_target_ip({"192.168.1.10", "192.168.1.20"}, "192.168.1.10") == "192.168.1.10");
+  CHECK(pick_target_ip({"192.168.1.20", "192.168.1.10"}, "192.168.1.20") == "192.168.1.20");
+  // none of them is the current one: first announced (unchanged rule)
+  CHECK(pick_target_ip({"192.168.1.30", "192.168.1.20"}, "192.168.1.10") == "192.168.1.30");
+  CHECK(pick_target_ip({"192.168.1.1"}, "192.168.1.10") == "192.168.1.1");  // no prefix match
+
   // --- browse_max_results ---
   CHECK(browse_max_results(0) == BROWSE_MIN_RESULTS);
   CHECK(browse_max_results(BROWSE_HEAP_RESERVE) == BROWSE_MIN_RESULTS);

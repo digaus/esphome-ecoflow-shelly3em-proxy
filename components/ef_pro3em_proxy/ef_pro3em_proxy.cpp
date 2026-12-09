@@ -1769,6 +1769,21 @@ void EfPro3emProxy::mdns_poll_scan_() {
     mdns_query_results_free(results);
 }
 
+#ifndef USE_EF_RPC_BACKEND
+// PLAN_C1: every IPv4 of an mDNS address list as dotted strings, appended in list order
+// (IPv4 only, limitations 6). pick_target_ip() chooses among them.
+static void append_ipv4s(const mdns_ip_addr_t *a, std::vector<std::string> &out) {
+  for (; a != nullptr; a = a->next) {
+    if (a->addr.type == ESP_IPADDR_TYPE_V4) {
+      char ipbuf[16];
+      esp_ip4_addr_t v4 = a->addr.u_addr.ip4;
+      snprintf(ipbuf, sizeof(ipbuf), IPSTR, IP2STR(&v4));
+      out.emplace_back(ipbuf);
+    }
+  }
+}
+#endif
+
 // results may be nullptr (nothing found): then only the select/auto-select part runs.
 void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
   size_t before = this->meters_.size();
@@ -1785,6 +1800,15 @@ void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
 
     // IPv4 of this result
     std::string ip;
+#ifndef USE_EF_RPC_BACKEND
+    // PLAN_C1: a meter may announce several IPv4s (Ethernet + WiFi) in varying order;
+    // the selected target keeps its IP while it is among them (no flip, no NVS write).
+    {
+      std::vector<std::string> ips;
+      append_ipv4s(r->addr, ips);
+      ip = pick_target_ip(ips, instance == this->target_instance_ ? this->target_ip_ : std::string());
+    }
+#else
     for (mdns_ip_addr_t *a = r->addr; a != nullptr; a = a->next) {
       if (a->addr.type == ESP_IPADDR_TYPE_V4) {
         char ipbuf[16];
@@ -1794,6 +1818,7 @@ void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
         break;
       }
     }
+#endif
     if (ip.empty())
       continue;
 
@@ -1894,19 +1919,6 @@ void EfPro3emProxy::publish_select_options_() {
 // ===========================================================================
 // PLAN_C1: fast reconnect to the saved / selected target (forward mode)
 // ===========================================================================
-// First IPv4 of an mDNS address list as dotted string, "" if none (IPv4 only, limitations 6).
-static std::string first_ipv4(const mdns_ip_addr_t *a) {
-  for (; a != nullptr; a = a->next) {
-    if (a->addr.type == ESP_IPADDR_TYPE_V4) {
-      char ipbuf[16];
-      esp_ip4_addr_t v4 = a->addr.u_addr.ip4;
-      snprintf(ipbuf, sizeof(ipbuf), IPSTR, IP2STR(&v4));
-      return ipbuf;
-    }
-  }
-  return "";
-}
-
 // Runs from discovery_tick_(). Attempts run at boot while the saved target is not
 // selected yet, and while the selected target is lost (its last forward got no answer)
 // or suspect (another device answers at its IP), one per FastDiscovery::RETRY_MS until
@@ -1990,17 +2002,20 @@ void EfPro3emProxy::poll_fast_query_() {
     return;  // still running
   mdns_query_async_delete(this->fast_search_);
   this->fast_search_ = nullptr;
-  std::string ip;
+  std::vector<std::string> ips;
   std::string host;
   for (mdns_result_t *r = results; r != nullptr; r = r->next) {
-    if (ip.empty())
-      ip = first_ipv4(r->addr);
+    if (ips.empty())
+      append_ipv4s(r->addr, ips);  // IPv4s of the first result that has any
     if (host.empty() && r->hostname != nullptr)
       host = r->hostname;
   }
   if (results != nullptr)
     mdns_query_results_free(results);
   const std::string &instance = this->fast_target_;
+  // Keep the target IP while the meter still announces it (dual-homed meter, see browse).
+  const std::string ip =
+      pick_target_ip(ips, instance == this->target_instance_ ? this->target_ip_ : std::string());
   const FastStep step = this->fast_.step();
   if (step == FastStep::SRV) {
     if (this->fast_.srv_done(!ip.empty(), !host.empty()) == FastStep::A) {
