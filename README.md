@@ -107,8 +107,10 @@ switch:
 | `lan_mode` | `direct` | `direct`: no LAN server, identical to earlier versions. `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP, see *LAN RPC interface*. |
 | `rpc_port` | `80` | Port of the Shelly RPC server (`proxy` only). |
 | `notify_interval` | `1s` | How often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). |
-| `ble_mode` | `on_demand` | `on_demand`: the BLE stack is off after boot; turn it on with the BLE switch (needed for EcoFlow onboarding); it turns itself off after `ble_timeout`. `always`: BLE on from boot, no auto-off (behaviour before this option existed); cannot be combined with `esp32_ble: enable_on_boot: false` (config error). `on_demand` requires `switch: - platform: ef_pro3em_proxy`. |
+| `ble_mode` | `on_demand` | `on_demand`: the BLE stack is off after boot; turn it on with the BLE switch (needed for EcoFlow onboarding); it turns itself off after `ble_timeout` (the virtual meter with cloud MQTT also about 5 s after onboarding, `ble_onboarding_auto_off`). `always`: BLE on from boot, no auto-off (behaviour before this option existed); cannot be combined with `esp32_ble: enable_on_boot: false` (config error). `on_demand` requires `switch: - platform: ef_pro3em_proxy`. |
 | `ble_timeout` | `10min` | `on_demand` only: BLE turns off this long after it was switched on or after the last BLE client disconnected; never while a client is connected. `0s` = never; otherwise 10s – 24h. |
+| `ble_onboarding_auto_off` | `true` | `on_demand` with the virtual meter and `mqtt_client:` only: switch BLE off once the EcoFlow cloud has finished onboarding, i.e. after the app stored the cloud broker over BLE (`MQTT.SetConfig`), the cloud connection came up and the cloud sent `Script.Start` (or 30 s after the cloud connected without it). If the app is still connected over BLE, the ESP restarts once and comes up with BLE off. No effect with `ble_mode: always` or the forwarding proxy. `false` = only `ble_timeout` / the switch. |
+| `ble_onboarding_timeout` | `5s` | Delay between the end of onboarding and the BLE switch-off (0s – 24h), so the app's last requests over BLE are still answered; ignored with `ble_onboarding_auto_off: false`. |
 
 `ef_model` and `ef_app` default to values captured from a genuine EcoFlow ×
 Shelly meter (2025); `ef_fw` and `ef_ver` default to the current Pro3EMEF stable
@@ -140,7 +142,9 @@ WiFi down (measured: ping avg 663 ms with BLE on vs 39 ms with BLE off), and an
 active BLE connection can keep WiFi from (re)connecting (`Auth Expired` in the
 log). Therefore BLE runs **on demand** by default: switch **BLE** on before
 onboarding in the EcoFlow app; it switches itself off `ble_timeout` (10 min)
-after the last BLE client disconnected, and is off again after every reboot.
+after the last BLE client disconnected (the virtual meter with `mqtt_client:`
+already about 5 s after the onboarding, see *Cloud MQTT* below), and is off
+again after every reboot.
 While BLE is on and WiFi has been down for more than 2 s, the proxy stops BLE
 advertising and disconnects BLE clients until WiFi is back. The status text
 shows `BLE off` while the stack is off. Only one `ef_pro3em_proxy` switch is
@@ -166,7 +170,8 @@ off, also with `ble_mode: always` for that one boot. Disconnect in the app first
 to avoid the restart (the ESP then waits up to 5 s after the last disconnect
 before it switches the stack off); the automatic switch-off after `ble_timeout`
 only happens without a connection and normally does not restart (only if a
-device connects in the second it takes to switch off). Do not combine the switch
+device connects in the second it takes to switch off); the switch-off after
+onboarding restarts if the app is still connected. Do not combine the switch
 with your own `ble.enable` / `ble.disable` automations: the proxy follows them,
 but its timer then starts over, and a `ble.enable` at runtime bypasses the
 restart and can crash the ESP.
@@ -182,7 +187,7 @@ modem sleep the ping rose from ~19 ms to ~200 ms in a measurement (BLE off).
 2. Open the node's web UI (port 80; port 8080 if you enabled `lan_mode: proxy`)
    or Home Assistant. Wait for mDNS to
    discover your meter(s), then pick one in the **Proxy Target** dropdown.
-3. Turn on the **BLE** switch, then add a *Shelly Pro3EM* energy meter in the EcoFlow app and let it onboard the proxy over Bluetooth. The selection is persisted across reboots; BLE switches itself off again afterwards.
+3. Turn on the **BLE** switch, then add a *Shelly Pro3EM* energy meter in the EcoFlow app and let it onboard the proxy over Bluetooth. The selection is persisted across reboots; BLE switches itself off again `ble_timeout` (10 min) after the app disconnected.
 
 ## LAN RPC interface (opt-in: `lan_mode: proxy`)
 
@@ -286,10 +291,14 @@ their `text_sensor:` block:
       return id(virt_mqtt).state_text();
 ```
 
-Turn the BLE switch on before
-onboarding (see above) and off again once the app has finished: with BLE on and
-heavy LAN load (WebSocket clients plus frequent HTTP polling) the network can
-stall for minutes, and `ble_mode: always` is not recommended under such load
+Turn the BLE switch on before onboarding (see above). BLE switches itself off
+about 5 s after the cloud has finished onboarding (`ble_onboarding_auto_off`,
+`ble_onboarding_timeout`, see the option table); if the app is still connected
+over BLE, the ESP restarts once for that (about 10 s). Until then no live data
+is sent, so the app shows the meter offline for that short time. If you turn the
+automatic switch-off off, switch BLE off yourself after onboarding: with BLE on
+and heavy LAN load (WebSocket clients plus frequent HTTP polling) the network
+can stall for minutes, and `ble_mode: always` is not recommended under such load
 (the ESP can run out of memory and restart).
 
 TLS: as long as a password is stored the ESP only talks to a broker whose
@@ -345,18 +354,20 @@ set to `null`. A config stored by a build without `mqtt_client:` (e.g. the Gen1
 or Home Assistant example) is not armed either: after switching to a build with
 `mqtt_client:`, send `MQTT.SetConfig` again.
 
-**While BLE is on, the virtual meter sends no live data notifications**
-(with `ble_mode: on_demand`, the default): from switching BLE on until it is
-off again there are no `em:0` / `emdata:0` notifications to the cloud and no
+**While BLE is on, the virtual meter sends no live data notifications** (with
+`ble_mode: on_demand`, the default): from switching BLE on until it is off again
+there are no `em:0` / `emdata:0` notifications to the cloud and no
 `NotifyStatus` to WebSocket clients; requests (`EM.GetStatus`,
 `Shelly.GetStatus` over BLE, HTTP, WebSocket or MQTT) are still answered.
 Onboarding in the EcoFlow app needs only BLE and the cloud MQTT connection, and
 the ESP has too little memory for BLE, TLS and the full notification stream at
-the same time. Switch BLE off after onboarding (or let `ble_timeout` do it):
-the notifications resume at once. With `ble_timeout: 0s` they stay paused until
-you switch BLE off. With `ble_mode: always` nothing is paused. If memory runs
-low, single periodic notifications are skipped (log warning
-`… skipped for low memory`) instead of crashing the ESP.
+the same time. BLE switches itself off about 5 s after onboarding
+(`ble_onboarding_auto_off`; otherwise switch it off or let `ble_timeout` do it):
+the notifications resume at once. With `ble_timeout: 0s` and
+`ble_onboarding_auto_off: false` they stay paused until you switch BLE off. With
+`ble_mode: always` nothing is paused. If memory runs low, single periodic
+notifications are skipped (log warning `… skipped for low memory`) instead of
+crashing the ESP.
 
 ### Data source: ESPHome / Home Assistant sensors (`sensors:`)
 

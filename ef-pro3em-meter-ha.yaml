@@ -71,6 +71,8 @@ ef_pro3em_proxy:
   # `ble_mode: always` for the old behaviour (BLE always on).
   # ble_mode: on_demand
   # ble_timeout: 10min             # 0s = never
+  # ble_onboarding_auto_off: true  # BLE off once the cloud finished onboarding (cloud MQTT only)
+  # ble_onboarding_timeout: 5s     # delay after onboarding before BLE goes off
 
 # Home Assistant sensors. unit_of_measurement is REQUIRED for power and energy
 # (W or kW, Wh or kWh): HA does not send units, and the meter converts with it.
