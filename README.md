@@ -78,6 +78,19 @@ external_components:
     components: [ef_pro3em_proxy]
 ```
 
+For the [virtual meter](#virtual-meter-ef_pro3em_meter-preview), load both
+components (`ef_pro3em_meter` builds on `ef_pro3em_proxy`):
+
+```yaml
+external_components:
+  - source: github://digaus/esphome-ecoflow-shelly3em-proxy
+    components: [ef_pro3em_proxy, ef_pro3em_meter]
+```
+
+The example YAMLs in this repository load the components the same way. To
+build against a local checkout instead, replace the source with
+`type: local` / `path: components`.
+
 Then configure it (see [`ef-pro3em-proxy.yaml`](ef-pro3em-proxy.yaml) for a
 complete, flashable example):
 
