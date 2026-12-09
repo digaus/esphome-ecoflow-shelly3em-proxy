@@ -35,17 +35,40 @@ EcoFlow-branded meter.
 
 ## How it works
 
+```mermaid
+flowchart LR
+    app["📱 EcoFlow app"]
+    storage["🔋 EcoFlow storage"]
+    cloud["☁️ EcoFlow cloud"]
+
+    subgraph esp ["ESP32 — this component"]
+        direction TB
+        ble["BLE: advertises as<br/>EcoFlowPro3EM-‹MAC›"]
+        local["answered locally:<br/>Shelly.GetDeviceInfo (EcoFlow identity)<br/>WiFi.SetConfig (stub)<br/>WiFi.GetStatus (direct: meter IP · proxy: ESP IP)<br/>Shelly.Update (blocked)"]
+        fwd["everything else:<br/>forwarded, id rewritten to the EcoFlow id"]
+        ble --> local
+        ble --> fwd
+    end
+
+    shelly["⚡ real Shelly 3EM<br/>(Pro3EM, 3EM Gen3, …)"]
+
+    app -- "BLE · Shelly RPC<br/>(onboarding)" --> ble
+    fwd -- "HTTP /rpc" --> shelly
+    shelly -- "MQTT (configured<br/>by the app)" --> cloud
+    cloud --- storage
+    storage -. "LAN · lan_mode: direct<br/>(default, untested)" .-> shelly
+    storage -. "LAN HTTP/WS /rpc<br/>lan_mode: proxy" .-> esp
+
+    classDef espNode fill:#e8f1fb,stroke:#2b6cb0,color:#1a365d
+    classDef ext fill:#f7f7f7,stroke:#888,color:#222
+    classDef meter fill:#fff4e5,stroke:#dd8a00,color:#5a3700
+    class ble,local,fwd espNode
+    class app,storage,cloud ext
+    class shelly meter
 ```
- EcoFlow app  ──BLE (Shelly mOS RPC)──▶  ESP32 (this component)  ──HTTP /rpc──▶  real Shelly 3EM
- EcoFlow (LAN) ──HTTP/WS /rpc──────────▶  real Shelly 3EM  (default lan_mode: direct, untested)
- EcoFlow (LAN) ──HTTP/WS /rpc──────────▶  ESP32 :80  (opt-in, lan_mode: proxy)
-                                           │
-                                           ├─ advertises as EcoFlowPro3EM-<MAC>
-                                           ├─ answers Shelly.GetDeviceInfo locally (spoofed EFPEM identity)
-                                           ├─ stubs WiFi.SetConfig locally
-                                           ├─ answers WiFi.GetStatus locally (direct: real meter's IP, proxy: ESP's IP)
-                                           └─ forwards everything else to the real meter, rewriting its id back to the EF id
-```
+
+Dotted arrows: the storage's LAN access, which depends on `lan_mode` and is not
+verified with an EcoFlow storage yet.
 
 This section describes the forwarding mode. The virtual meter answers all
 RPCs from its own values instead and is described in
