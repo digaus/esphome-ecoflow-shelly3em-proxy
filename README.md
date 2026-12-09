@@ -36,13 +36,13 @@ EcoFlow-branded meter.
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     app(["📱 EcoFlow app"])
     storage(["🔋 EcoFlow storage"])
     cloud(["☁️ EcoFlow cloud"])
 
     subgraph esp ["🔌 ESP32 · ef_pro3em_proxy"]
-        direction TB
+        direction LR
         ident["🪪 EcoFlow identity<br/>EcoFlowPro3EM-‹MAC›"]
         fwd["🔁 RPC forwarder<br/>id rewritten · updates blocked"]
         ident --> fwd
@@ -355,7 +355,7 @@ own `em:0` / `emdata:0` values. BLE is on demand here too (BLE switch, see above
 forwarding.
 
 ```mermaid
-flowchart LR
+flowchart TB
     ha(["🏠 Home Assistant /<br/>ESPHome sensors"])
     gen1(["⚡ Shelly 3EM Gen1"])
     app(["📱 EcoFlow app"])
@@ -363,7 +363,7 @@ flowchart LR
     storage(["🔋 EcoFlow storage"])
 
     subgraph esp ["🔌 ESP32 · ef_pro3em_meter"]
-        direction TB
+        direction LR
         source["📥 data source<br/>sensors: · shelly_gen1:"]
         model["🧮 virtual Pro3EM<br/>em:0 · emdata:0"]
         source --> model
