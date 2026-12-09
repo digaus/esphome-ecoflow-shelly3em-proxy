@@ -2,6 +2,7 @@
 #include "rpc_util.h"
 #include "log_redact.h"
 #include "ecoflow_ca.h"
+#include "discovery_util.h"
 
 #ifdef USE_ESP32
 
@@ -123,6 +124,14 @@ struct ForwardResult {
 struct TargetPref {
   char name[64];
 };
+#ifndef USE_EF_RPC_BACKEND
+// PLAN_C1: last good IPv4 of the saved target, bound to its instance label. Own key, so
+// TargetPref keeps its size (a size change would drop the stored selection).
+struct TargetAddrPref {
+  char instance[64];
+  char ip[16];
+};
+#endif
 }  // namespace
 
 // ===========================================================================
@@ -220,6 +229,19 @@ void EfPro3emProxy::setup() {
     if (!this->saved_target_.empty())
       ESP_LOGI(TAG, "Restored saved target: %s (waiting for it to be rediscovered)", this->saved_target_.c_str());
   }
+#ifndef USE_EF_RPC_BACKEND
+  // PLAN_C1: last good IP of the saved target (probed first after boot).
+  this->target_addr_pref_ =
+      global_preferences->make_preference<TargetAddrPref>(fnv1_hash("ef_pro3em_proxy_target_addr"));
+  TargetAddrPref ap{};
+  if (!this->saved_target_.empty() && this->target_addr_pref_.load(&ap)) {
+    ap.instance[sizeof(ap.instance) - 1] = '\0';
+    ap.ip[sizeof(ap.ip) - 1] = '\0';
+    this->saved_ip_ = saved_ip_for(ap.instance, ap.ip, this->saved_target_);
+    if (!this->saved_ip_.empty())
+      ESP_LOGI(TAG, "Saved target's last IP: %s (probing it first)", this->saved_ip_.c_str());
+  }
+#endif
 }
 
 void EfPro3emProxy::save_target_pref_(const std::string &instance) {
@@ -234,6 +256,22 @@ void EfPro3emProxy::save_target_pref_(const std::string &instance) {
   else
     ESP_LOGW(TAG, "Failed to persist target preference");
 }
+
+#ifndef USE_EF_RPC_BACKEND
+void EfPro3emProxy::save_target_ip_pref_(const std::string &instance, const std::string &ip) {
+  if (instance != this->saved_target_ || ip == this->saved_ip_ || !parse_ipv4(ip).has_value())
+    return;  // not the persisted target, unchanged, or not an IPv4
+  TargetAddrPref ap{};
+  strncpy(ap.instance, instance.c_str(), sizeof(ap.instance) - 1);
+  strncpy(ap.ip, ip.c_str(), sizeof(ap.ip) - 1);
+  if (this->target_addr_pref_.save(&ap)) {
+    this->saved_ip_ = ip;
+    ESP_LOGD(TAG, "Saved target IP preference: %s", ip.c_str());
+  } else {
+    ESP_LOGW(TAG, "Failed to persist target IP preference");
+  }
+}
+#endif
 
 // Spin up the HTTP-forward worker task and its queues. The forward to the real
 // meter blocks for seconds; keeping it off the main loop stops it from stalling
@@ -1480,6 +1518,9 @@ bool EfPro3emProxy::select_target(const std::string &instance) {
   this->derive_ef_identity_(this->real_mac_upper_);
   this->apply_advertising_();
   this->save_target_pref_(m.instance);
+#ifndef USE_EF_RPC_BACKEND
+  this->save_target_ip_pref_(m.instance, m.ip);  // PLAN_C1
+#endif
   return true;
 }
 
@@ -1570,7 +1611,14 @@ std::string EfPro3emProxy::forward_http_(const std::string &req_json, const std:
 bool EfPro3emProxy::mdns_start_scan_() {
   if (this->mdns_search_ != nullptr)
     return false;  // previous query still running -> retry next loop
+#ifndef USE_EF_RPC_BACKEND
+  // PLAN_C1: cap from the free internal heap (20..100); every answer is a heap block chain.
+  this->browse_cap_ = browse_max_results(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  this->mdns_search_ =
+      mdns_query_async_new(nullptr, "_shelly", "_tcp", MDNS_TYPE_PTR, 2000, this->browse_cap_, nullptr);
+#else
   this->mdns_search_ = mdns_query_async_new(nullptr, "_shelly", "_tcp", MDNS_TYPE_PTR, 2000, 20, nullptr);
+#endif
   if (this->mdns_search_ == nullptr) {
     ESP_LOGD(TAG, "mdns_query_async_new failed; retrying in %us", (unsigned) (STARTUP_SCAN_INTERVAL_MS / 1000));
     return false;
@@ -1595,7 +1643,13 @@ void EfPro3emProxy::mdns_poll_scan_() {
 // results may be nullptr (nothing found): then only the select/auto-select part runs.
 void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
   size_t before = this->meters_.size();
+#ifndef USE_EF_RPC_BACKEND
+  unsigned answers = 0;  // PLAN_C1: raw answer count for the debug line below
+#endif
   for (mdns_result_t *r = results; r != nullptr; r = r->next) {
+#ifndef USE_EF_RPC_BACKEND
+    answers++;
+#endif
     if (r->instance_name == nullptr)
       continue;
     std::string instance = r->instance_name;
@@ -1647,7 +1701,17 @@ void EfPro3emProxy::process_mdns_results_(mdns_result_t *results) {
     if (is_new)
       ESP_LOGI(TAG, "Discovered 3EM meter: %s @ %s (app=%s)", instance.c_str(), ip.c_str(),
                app.empty() ? "?" : app.c_str());
+#ifndef USE_EF_RPC_BACKEND
+    // PLAN_C1: follow the selected target to a new IP (DHCP); select_target() is
+    // idempotent for the same instance and would keep the old one.
+    if (instance == this->target_instance_ && ip != this->target_ip_)
+      this->update_target_ip_(ip);
+#endif
   }
+#ifndef USE_EF_RPC_BACKEND
+  ESP_LOGD(TAG, "mDNS browse: %u _shelly._tcp answer(s) (max %u), %u 3EM meter(s) known", answers,
+           (unsigned) this->browse_cap_, (unsigned) this->meters_.size());
+#endif
 
 #ifdef USE_SELECT
   // Publish options to the select FIRST, so the following publish_state() uses
@@ -1694,6 +1758,29 @@ void EfPro3emProxy::publish_select_options_() {
   ESP_LOGD(TAG, "Published %u target option(s) to the select", (unsigned) opts.size());
   if (!this->target_instance_.empty())
     this->target_select_->publish_state(this->target_instance_);
+}
+#endif
+
+#ifndef USE_EF_RPC_BACKEND
+// ===========================================================================
+// PLAN_C1: saved target IP (forward mode)
+// ===========================================================================
+void EfPro3emProxy::set_saved_target_ip(const std::string &ip) {
+  if (this->saved_target_.empty() || !parse_ipv4(ip).has_value()) {
+    ESP_LOGW(TAG, "set_saved_target_ip(%s) ignored: no saved target or not an IPv4", ip.c_str());
+    return;
+  }
+  this->saved_ip_.clear();  // force the write
+  this->save_target_ip_pref_(this->saved_target_, ip);
+  global_preferences->sync();
+  ESP_LOGI(TAG, "Saved target IP set to %s (used at the next boot)", ip.c_str());
+}
+
+void EfPro3emProxy::update_target_ip_(const std::string &ip) {
+  ESP_LOGI(TAG, "Target %s moved: %s -> %s", this->target_instance_.c_str(), this->target_ip_.c_str(), ip.c_str());
+  this->target_ip_ = ip;
+  this->mqtt_poll_now_ = true;  // fresh meter MQTT state from the new address
+  this->save_target_ip_pref_(this->target_instance_, ip);
 }
 #endif
 

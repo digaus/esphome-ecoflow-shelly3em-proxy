@@ -159,6 +159,11 @@ class EfPro3emProxy : public Component {
   bool select_target(const std::string &instance);
   // Current target instance (empty if none chosen yet).
   const std::string &current_target() const { return this->target_instance_; }
+#ifndef USE_EF_RPC_BACKEND
+  // PLAN_C1 (test / maintenance, forward mode): overwrite the persisted last IP of the
+  // saved target (must be a dotted IPv4) and write it to flash now; probed at the next boot.
+  void set_saved_target_ip(const std::string &ip);
+#endif
 
   // Separate fields for the web UI (one combined line gets too wide).
   std::string status_string() const;                           // one-liner (kept for convenience)
@@ -280,6 +285,13 @@ class EfPro3emProxy : public Component {
 #ifdef USE_SELECT
   void publish_select_options_();
 #endif
+#ifndef USE_EF_RPC_BACKEND
+  // ---- PLAN_C1: target IP persistence (forward mode; not compiled into meter builds) ----
+  void update_target_ip_(const std::string &ip);  // the selected target answers at another IP
+  // Persist the last good IP of the selected target (separate preference, so the
+  // existing target preference keeps its size and survives the update).
+  void save_target_ip_pref_(const std::string &instance, const std::string &ip);
+#endif
 
   esp32_ble_server::BLEServer *server_{nullptr};
   esp32_ble_server::BLECharacteristic *ch_data_{nullptr};
@@ -384,6 +396,12 @@ class EfPro3emProxy : public Component {
   // instead of grabbing whichever meter happens to be found first.
   ESPPreferenceObject target_pref_;
   std::string saved_target_;
+#ifndef USE_EF_RPC_BACKEND
+  // PLAN_C1: last good IPv4 of saved_target_ ("" = unknown) and the browse cap.
+  ESPPreferenceObject target_addr_pref_;
+  std::string saved_ip_;
+  uint32_t browse_cap_{0};  // max_results of the running / last browse
+#endif
 #ifdef USE_EF_RPC_BACKEND
   RpcBackend *backend_{nullptr};
   bool em_quiet_logged_{false};  // PLAN_B4 Task 5b: last logged em_quiet() state
