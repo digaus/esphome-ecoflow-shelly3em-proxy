@@ -22,6 +22,7 @@ from esphome.const import (
     CONF_UPDATE_INTERVAL,
     CONF_USERNAME,
 )
+from esphome.core import CORE
 import esphome.final_validate as fv
 
 from .source_sensors import SENSORS_SCHEMA, final_validate_sensors, sensors_to_code
@@ -56,6 +57,7 @@ Gen1Source = ef_pro3em_meter_ns.class_("Gen1Source")
 CONF_MQTT_CLIENT = "mqtt_client"
 CONF_ALLOW_INSECURE_TLS = "allow_insecure_tls"
 CONF_EM_NOTIFY_INTERVAL = "em_notify_interval"
+CONF_NOTIFY_INTERVAL = "notify_interval"
 MqttClientLink = ef_pro3em_meter_ns.class_("MqttClientLink", cg.Component)
 
 # ESP MQTT client to the EcoFlow cloud (PLAN_B4). Broker, credentials and topics
@@ -220,6 +222,13 @@ def _final_validate(config):
             "ef_pro3em_meter: ef_pro3em_proxy 'lan_mode' is not 'proxy', so the "
             "virtual meter answers over BLE only (no HTTP/WebSocket RPC)."
         )
+    ws_min = proxy.get(CONF_NOTIFY_INTERVAL)
+    if ws_min is not None and not 1000 <= ws_min.total_milliseconds <= 300000:
+        raise cv.Invalid(
+            "ef_pro3em_meter: with the virtual meter, ef_pro3em_proxy 'notify_interval' is the "
+            "minimum cadence of the WebSocket NotifyStatus (sent on change otherwise); "
+            "allowed 1s-300s, or remove it to send on change only."
+        )
     if CONF_SENSORS in config:
         final_validate_sensors(config[CONF_SENSORS], config[CONF_STALE_TIMEOUT])
     if CONF_MQTT_CLIENT in config and "mqtt" in full:
@@ -244,6 +253,10 @@ async def to_code(config):
     proxy = await cg.get_variable(config[CONF_EF_PRO3EM_PROXY_ID])
     cg.add(var.set_proxy(proxy))
     cg.add(proxy.set_backend(var))
+    # PLAN_B5: the virtual WS NotifyStatus is change-driven; ef_pro3em_proxy
+    # notify_interval (optional) is its minimum cadence, absent = 0 = off.
+    proxy_conf = CORE.config["ef_pro3em_proxy"]
+    cg.add(proxy.set_notify_interval(proxy_conf[CONF_NOTIFY_INTERVAL] if CONF_NOTIFY_INTERVAL in proxy_conf else 0))
 
     if CONF_IDENTITY_MAC in config:
         cg.add(var.set_identity_mac(config[CONF_IDENTITY_MAC]))

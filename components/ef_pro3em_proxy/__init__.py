@@ -90,9 +90,11 @@ CONFIG_SCHEMA = cv.All(
                 LAN_MODES, lower=True
             ),
             cv.Optional(CONF_RPC_PORT, default=80): cv.port,
-            cv.Optional(
-                CONF_NOTIFY_INTERVAL, default="1s"
-            ): cv.positive_time_period_milliseconds,
+            # Forward: NotifyStatus poll period (default 1s). Virtual meter
+            # (ef_pro3em_meter present): minimum cadence of the change-driven WS
+            # NotifyStatus, 1s-300s, absent = only on change (PLAN_B5; validated and
+            # applied by ef_pro3em_meter).
+            cv.Optional(CONF_NOTIFY_INTERVAL): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_BLE_MODE, default="on_demand"): cv.enum(
                 BLE_MODES, lower=True
             ),
@@ -177,7 +179,14 @@ async def to_code(config):
 
     cg.add(var.set_lan_mode(config[CONF_LAN_MODE]))
     cg.add(var.set_rpc_port(config[CONF_RPC_PORT]))
-    cg.add(var.set_notify_interval(config[CONF_NOTIFY_INTERVAL]))
+    if "ef_pro3em_meter" not in CORE.config:
+        # Forward mode only; the virtual meter sets it itself (PLAN_B5). Same generated
+        # call as before (set_notify_interval(1000) by default): forward stays identical.
+        cg.add(
+            var.set_notify_interval(
+                config.get(CONF_NOTIFY_INTERVAL, cv.positive_time_period_milliseconds("1s"))
+            )
+        )
     cg.add(var.set_ble_mode(config[CONF_BLE_MODE]))
     cg.add(var.set_ble_timeout(config[CONF_BLE_TIMEOUT]))
     if config[CONF_BLE_ONBOARDING_AUTO_OFF]:

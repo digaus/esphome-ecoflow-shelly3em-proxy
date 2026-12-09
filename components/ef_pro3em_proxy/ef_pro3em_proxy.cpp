@@ -320,8 +320,16 @@ void EfPro3emProxy::drain_inbound_() {
           // Escape-aware: content stays JSON-escaped and is re-embedded verbatim
           // as "dst" (inject_dst / NotifyStatus), so no double escaping.
           std::string src = extract_str_raw(msg->frame, "src");
-          if (!src.empty())
+          if (!src.empty()) {
+#if defined(USE_EF_LAN_RPC) && defined(USE_EF_RPC_BACKEND)
+            // PLAN_B5: a client that identifies itself gets a NotifyStatus without waiting
+            // for a value change (sent once the 1 s gap allows; all identified clients get it).
+            auto known = this->ws_clients_.find(fd);
+            if (known == this->ws_clients_.end() || known->second.empty())
+              this->ws_em_cadence_.invalidate();
+#endif
             this->ws_clients_[fd] = std::move(src);
+          }
           auto it = this->ws_clients_.find(fd);
           msg->origin.ws_src = (it != this->ws_clients_.end()) ? it->second : std::string();
         }
@@ -447,7 +455,7 @@ void EfPro3emProxy::on_internal_result_(const std::string &resp) {
 }
 
 #ifdef USE_EF_RPC_BACKEND
-// Virtual meter: NotifyStatus from the backend's own Shelly.GetStatus, built
+// Virtual meter: NotifyStatus from the backend's own Shelly.GetStatus, on change (PLAN_B5), built
 // synchronously on the main loop (no forward worker). Same gates as notify_tick_().
 void EfPro3emProxy::virtual_notify_tick_() {
   if (this->lan_mode_ != LanMode::PROXY || !this->rpc_server_started_ || this->ef_id_.empty())
@@ -458,8 +466,6 @@ void EfPro3emProxy::virtual_notify_tick_() {
       return;
     this->notify_backoff_ = false;
   }
-  if (now - this->last_notify_ < this->notify_interval_)
-    return;
   bool subscribed = false;
   for (const auto &c : this->ws_clients_) {
     if (!c.second.empty()) {
@@ -472,20 +478,26 @@ void EfPro3emProxy::virtual_notify_tick_() {
   // PLAN_B4 Task 5b: no periodic em data while BLE is in use (onboarding needs only
   // BLE + MQTT, Human decision 2026-12-08); resumes when BLE is off.
   const bool quiet = this->em_quiet();
-  if (!quiet)
-    this->last_notify_ = now;
+  // PLAN_B5 (Human decisions 2026-12-09): a frame when the em:0 values changed since the
+  // last frame, when a client identified itself (drain_inbound_), or at least every
+  // notify_interval_ if set (0 = off); never sooner than EmCadence::MIN_GAP_MS.
+  const uint32_t fp = quiet ? 0 : this->backend_->em_change_token();
+  const bool due = !quiet && this->ws_em_cadence_.due(now, fp, this->notify_interval_);
   // PLAN_B4 Task 5b: the ~2 KB Shelly.GetStatus frame aborted the device on a full heap
   // (gate run 2026-12-08 11:13: rpc_shelly_status_ -> result_envelope -> operator new).
-  const bool skip = !quiet && !this->notify_heap_guard_.allow(largest_internal_block());
-  // On every pass, not only on a skip (code review cycle 1 NB1): skips after the first
-  // WARN are reported at most WARN_INTERVAL_MS later, also once the heap has recovered.
+  const bool skip = due && !this->notify_heap_guard_.allow(largest_internal_block());
+  // On every pass (code review cycle 1 NB1); take_warn() itself limits the WARN to 1/min.
   uint32_t n = 0, block = 0;
   if (this->notify_heap_guard_.take_warn(now, &n, &block))
     ESP_LOGW(TAG, "Virtual NotifyStatus: %u skipped for low memory (largest free block %u B < %u B; %u since boot)",
              (unsigned) n, (unsigned) block, (unsigned) HeapGuard::NOTIFY_MIN_BLOCK,
              (unsigned) this->notify_heap_guard_.total());
-  if (quiet || skip)
+  if (!due)
     return;
+  if (skip) {
+    this->ws_em_cadence_.mark_skipped(now);  // retried after the min gap
+    return;
+  }
   const std::string req = "{\"id\":0,\"src\":\"ef_proxy\",\"method\":\"Shelly.GetStatus\"}";
   const std::string method = "Shelly.GetStatus";
   const std::string method_lc = "shelly.getstatus";
@@ -493,6 +505,12 @@ void EfPro3emProxy::virtual_notify_tick_() {
   std::string resp;
   if (!this->backend_->handle_rpc(RpcCall{req, method, method_lc, id_tok}, &resp))
     resp.clear();  // no Shelly.GetStatus in the backend -> treated as a failed poll (back-off)
+  // Review NB2: on_internal_result_() sends nothing for an error envelope / a status without
+  // em:0 (5 s back-off); then nothing reached the clients, so force a resend after the gap.
+  if (resp.find("\"em:0\"") == std::string::npos)
+    this->ws_em_cadence_.mark_skipped(now);
+  else
+    this->ws_em_cadence_.mark_sent(now, fp);
   this->on_internal_result_(resp);
 }
 #endif

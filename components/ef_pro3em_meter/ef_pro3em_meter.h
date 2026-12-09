@@ -55,6 +55,7 @@ class EfPro3emMeter : public Component, public ef_pro3em_proxy::RpcBackend {
   bool cloud_server_set() const override { return this->mqtt_link_ != nullptr && this->mqtt_configured(); }
   bool cloud_connected() const override { return this->mqtt_link_ != nullptr && this->mqtt_link_->connected(); }
   bool cloud_link_built() const override { return this->mqtt_link_ != nullptr; }
+  uint32_t em_change_token() override { return em_fingerprint(this->current_em()); }  // PLAN_B5
 
   // ---- data sink (sources, YAML lambdas). Main loop only. ----
   // A sample with a non-finite phase power counts as publish_failure().

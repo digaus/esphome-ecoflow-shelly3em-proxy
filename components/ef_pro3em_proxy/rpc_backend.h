@@ -11,6 +11,7 @@
 
 #ifdef USE_EF_RPC_BACKEND
 
+#include <cstdint>
 #include <string>
 
 namespace esphome::ef_pro3em_proxy {
@@ -48,6 +49,10 @@ class RpcBackend {
   // A cloud MQTT client is built in (mqtt_client:), whatever its stored config: the auto-off
   // can act at all (Task 10 review NB2, setup / dump_config lines only).
   virtual bool cloud_link_built() const { return false; }
+  // PLAN_B5: fingerprint of the em:0 values a Shelly.GetStatus would carry now
+  // (ef_pro3em_meter::em_fingerprint of current_em()); the virtual WS NotifyStatus is
+  // sent when it changes. Main loop only, cheap (no JSON).
+  virtual uint32_t em_change_token() = 0;
 };
 
 }  // namespace esphome::ef_pro3em_proxy

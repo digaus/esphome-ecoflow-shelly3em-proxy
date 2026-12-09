@@ -60,6 +60,7 @@
 #include "rpc_types.h"
 #include "ble_demand.h"
 #include "heap_guard.h"
+#include "em_cadence.h"
 #include "shelly_rpc_server.h"  // empty unless USE_EF_LAN_RPC (lan_mode: proxy)
 #ifdef USE_EF_RPC_BACKEND
 #include "rpc_backend.h"
@@ -331,7 +332,7 @@ class EfPro3emProxy : public Component {
 
   // Transport routing / LAN RPC config
   LanMode lan_mode_{LanMode::DIRECT};
-  uint32_t notify_interval_{1000};
+  uint32_t notify_interval_{1000};  // forward: NotifyStatus poll period; virtual (PLAN_B5): WS NotifyStatus minimum cadence, 0 = off
   uint16_t rpc_port_{80};
   uint16_t web_port_{0};
   QueueHandle_t inbound_q_{nullptr};
@@ -352,6 +353,7 @@ class EfPro3emProxy : public Component {
 #ifdef USE_EF_RPC_BACKEND
   void virtual_notify_tick_();  // NotifyStatus from the backend's own Shelly.GetStatus
   HeapGuard notify_heap_guard_;  // PLAN_B4 Task 5b: skips the virtual NotifyStatus on a low heap
+  EmCadence ws_em_cadence_;  // PLAN_B5: change-driven virtual WS NotifyStatus
 #endif
 #endif
 
