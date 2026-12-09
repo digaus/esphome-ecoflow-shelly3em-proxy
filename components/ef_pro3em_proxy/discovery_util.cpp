@@ -69,8 +69,10 @@ ProbeResult check_device_info(const std::string &resp, const std::string &instan
 bool answer_from_other_device(const std::string &resp, const std::string &expected_id) {
   if (expected_id.empty())
     return false;
+  // No "src" = unverified: a real Shelly Gen2+ names itself in every HTTP RPC answer,
+  // result and error alike (build/c1/real_meter_rpc_src.txt, Pro 3EM fw 2.2.1).
   const std::string src = extract_str_raw(resp, "src");
-  return !src.empty() && to_lower(src) != to_lower(expected_id);
+  return src.empty() || to_lower(src) != to_lower(expected_id);
 }
 
 uint32_t browse_max_results(uint32_t free_internal) {

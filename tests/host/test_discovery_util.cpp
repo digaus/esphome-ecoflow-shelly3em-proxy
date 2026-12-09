@@ -110,8 +110,18 @@ int main() {
   CHECK(!answer_from_other_device("{\"id\":7,\"src\":\"SHELLY3EM63G3-8CBFEA9A1B90\",\"result\":{}}", inst));
   CHECK(answer_from_other_device("{\"id\":7,\"src\":\"shellypro3em-ec6260976478\",\"result\":{}}", inst));
   CHECK(answer_from_other_device("{\"id\":7,\"src\":\"shellyplusplugs-aabbccddeeff\",\"error\":{\"code\":404}}", inst));
-  CHECK(!answer_from_other_device("{\"id\":7,\"result\":{}}", inst));         // no src: no evidence
-  CHECK(!answer_from_other_device("<html>router login</html>", inst));         // not a Shelly frame
+  // no src = unverified (NB3): a real Shelly names itself in result and error answers
+  CHECK(answer_from_other_device("{\"id\":7,\"result\":{}}", inst));
+  CHECK(answer_from_other_device("{\"id\":7,\"error\":{\"code\":404,\"message\":\"No handler\"}}", inst));
+  CHECK(answer_from_other_device("<html><body>404 Not Found</body></html>", inst));  // router / printer
+  CHECK(answer_from_other_device("{\"id\":7,\"src\":\"\",\"result\":{}}", inst));  // empty src
+  CHECK(!answer_from_other_device("<html>router login</html>", ""));           // no expected id
+  // real Pro 3EM HTTP answers (build/c1/real_meter_rpc_src.txt): accepted for their own id only
+  const std::string pro = "shellypro3em-ec6260976478";
+  CHECK(!answer_from_other_device("{\"id\":2,\"src\":\"shellypro3em-ec6260976478\",\"error\":{\"code\":404,"
+                                  "\"message\":\"No handler for Foo.Bar\"}}", pro));
+  CHECK(!answer_from_other_device("{\"id\":4,\"src\":\"shellypro3em-ec6260976478\",\"error\":{\"code\":-103,"
+                                  "\"message\":\"Missing required argument 'id'!\"}}", pro));
   CHECK(!answer_from_other_device("{\"id\":7,\"src\":\"x\",\"result\":{}}", ""));  // no expected id
   // a string VALUE "src" inside the result does not count as the key
   CHECK(!answer_from_other_device("{\"id\":7,\"result\":{\"name\":\"src\"},\"src\":\"" + inst + "\"}", inst));

@@ -40,8 +40,9 @@ ProbeResult check_device_info(const std::string &resp, const std::string &instan
 
 // Foreign-answer check of a forwarded response (PLAN_C1, forward to the selected
 // target): true if the frame names a sender device ("src", the first such key, i.e. the
-// top-level one in Shelly frames) that is not expected_id (case-insensitive). False if
-// expected_id is empty or the frame carries no "src" (no evidence either way).
+// top-level one in Shelly frames) that is not expected_id (case-insensitive), or carries
+// no "src" at all (unverified: not JSON, a non-Shelly host). False only if "src" equals
+// expected_id, or expected_id is empty (no target identity to compare against).
 bool answer_from_other_device(const std::string &resp, const std::string &expected_id);
 
 // max_results for the full _shelly._tcp browse, from the free internal heap in bytes:

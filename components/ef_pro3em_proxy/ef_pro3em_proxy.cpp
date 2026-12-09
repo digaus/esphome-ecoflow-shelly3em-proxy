@@ -347,14 +347,15 @@ void EfPro3emProxy::poll_forward_results_() {
       this->on_probe_result_(resp, ip);  // PLAN_C1: raw body, never rewritten or routed
       continue;
     }
-    // PLAN_C1 (D8): an answer that names another device than the selected target is
-    // never routed, whether it comes from target_ip_ (DHCP gave the address away) or is
+    // PLAN_C1 (D8): an answer that names another device than the selected target, or
+    // no device at all (no "src", code review cycle 1 Task 4 NB3), is never routed, whether it comes from target_ip_ (DHCP gave the address away) or is
     // still in flight from a previous address. Only one from target_ip_ makes the
     // target suspect: forward nothing more until the meter is confirmed again.
     const bool at_target = !ip.empty() && ip == this->target_ip_;
     if (!resp.empty() && answer_from_other_device(resp, this->real_id_)) {
+      const std::string src = extract_str_raw(resp, "src");
       ESP_LOGW(TAG, "%s answered as %s, not as %s; answer dropped%s", ip.c_str(),
-               extract_str_raw(resp, "src").c_str(), this->real_id_.c_str(),
+               src.empty() ? "(no src)" : src.c_str(), this->real_id_.c_str(),
                at_target ? ", forwarding paused, looking the meter up" : "");
       resp.clear();
       if (at_target)
@@ -1019,8 +1020,9 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
       // PLAN_C1 (D8, code review cycle 1 Task 4 NB1): the same foreign-answer guard as
       // poll_forward_results_(); this answer always comes from target_ip_.
       if (!resp.empty() && answer_from_other_device(resp, this->real_id_)) {
+        const std::string src = extract_str_raw(resp, "src");
         ESP_LOGW(TAG, "%s answered as %s, not as %s; answer dropped, forwarding paused, looking the meter up",
-                 this->target_ip_.c_str(), extract_str_raw(resp, "src").c_str(), this->real_id_.c_str());
+                 this->target_ip_.c_str(), src.empty() ? "(no src)" : src.c_str(), this->real_id_.c_str());
         resp.clear();
         this->target_suspect_ = true;
       }
