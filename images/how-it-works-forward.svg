@@ -58,27 +58,31 @@
   <text x="450" y="253" text-anchor="middle" font-size="11" fill="#1e5a96">advertises as EcoFlowPro3EM-‹MAC›</text>
   <text x="450" y="268" text-anchor="middle" font-size="11" fill="#607d8b">answers identity · forwards the rest</text>
 
-  <!-- Shelly DIN-rail meter -->
+  <!-- Shelly Pro 3EM style DIN-rail module (1 unit wide) -->
   <g filter="url(#sh)">
-    <rect x="700" y="66" width="136" height="168" rx="10" fill="#fafafa" stroke="#b0bec5"/>
+    <rect x="738" y="58" width="60" height="38" rx="4" fill="#eceff1" stroke="#b0bec5"/>
+    <rect x="724" y="92" width="88" height="136" rx="8" fill="#f5f6f7" stroke="#b0bec5"/>
   </g>
-  <rect x="700" y="66" width="136" height="30" rx="10" fill="#eceff1"/>
-  <rect x="700" y="204" width="136" height="30" rx="10" fill="#eceff1"/>
-  <g fill="#ffffff" stroke="#90a4ae">
-    <circle cx="718" cy="81" r="7"/><circle cx="742" cy="81" r="7"/><circle cx="766" cy="81" r="7"/><circle cx="790" cy="81" r="7"/><circle cx="814" cy="81" r="7"/>
-    <circle cx="718" cy="219" r="7"/><circle cx="742" cy="219" r="7"/><circle cx="766" cy="219" r="7"/><circle cx="790" cy="219" r="7"/><circle cx="814" cy="219" r="7"/>
+  <rect x="742" y="61" width="52" height="30" rx="3" fill="#43a047"/>
+  <g fill="#c8e6c9" stroke="#2e7d32" stroke-width="1.2">
+    <circle cx="756" cy="69" r="5"/><circle cx="780" cy="69" r="5"/><circle cx="756" cy="83" r="5"/><circle cx="780" cy="83" r="5"/>
   </g>
-  <g stroke="#90a4ae" stroke-width="2">
-    <line x1="714" y1="81" x2="722" y2="81"/><line x1="738" y1="81" x2="746" y2="81"/><line x1="762" y1="81" x2="770" y2="81"/><line x1="786" y1="81" x2="794" y2="81"/><line x1="810" y1="81" x2="818" y2="81"/>
-    <line x1="714" y1="219" x2="722" y2="219"/><line x1="738" y1="219" x2="746" y2="219"/><line x1="762" y1="219" x2="770" y2="219"/><line x1="786" y1="219" x2="794" y2="219"/><line x1="810" y1="219" x2="818" y2="219"/>
+  <g stroke="#2e7d32" stroke-width="1.5">
+    <line x1="753" y1="69" x2="759" y2="69"/><line x1="777" y1="69" x2="783" y2="69"/><line x1="753" y1="83" x2="759" y2="83"/><line x1="777" y1="83" x2="783" y2="83"/>
   </g>
-  <rect x="722" y="110" width="92" height="40" rx="4" fill="#263238"/>
-  <text x="768" y="136" text-anchor="middle" font-size="16" font-weight="700" fill="#80deea">3EM</text>
-  <circle cx="732" cy="170" r="4" fill="#66bb6a"/><circle cx="746" cy="170" r="4" fill="#ffca28"/>
-  <rect x="770" y="164" width="44" height="12" rx="6" fill="#cfd8dc"/>
-  <path d="M736,186 l6,-8 l-2,6 h5 l-6,9 l2,-7 z" fill="#ffa000"/>
-  <text x="768" y="258" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">real Shelly 3EM</text>
-  <text x="768" y="275" text-anchor="middle" font-size="11" fill="#607d8b">Pro3EM · 3EM Gen3 · …</text>
+  <rect x="734" y="102" width="68" height="112" rx="5" fill="#ffffff" stroke="#e0e3e6"/>
+  <g font-size="8" font-weight="700" fill="#37474f" text-anchor="end">
+    <text x="788" y="118">Power</text><text x="788" y="131">Wi-Fi</text><text x="788" y="144">LAN</text><text x="788" y="163">Count</text>
+  </g>
+  <circle cx="794" cy="115.5" r="2.4" fill="#43a047"/><circle cx="794" cy="128.5" r="2.4" fill="#1e88e5"/>
+  <circle cx="794" cy="141.5" r="2.4" fill="#b0bec5"/><circle cx="794" cy="160.5" r="2.4" fill="#ffa000"/>
+  <text x="768" y="186" text-anchor="middle" font-size="11" font-weight="800" fill="#455a64">Pro 3EM</text>
+  <text x="768" y="205" text-anchor="middle" font-size="7.5" font-weight="700" fill="#607d8b">Reset</text>
+  <rect x="732" y="226" width="32" height="20" rx="3" fill="#263238"/>
+  <rect x="772" y="226" width="32" height="20" rx="3" fill="#263238"/>
+  <g fill="#546e7a"><rect x="738" y="232" width="8" height="8" rx="1"/><rect x="750" y="232" width="8" height="8" rx="1"/><rect x="778" y="232" width="8" height="8" rx="1"/><rect x="790" y="232" width="8" height="8" rx="1"/></g>
+  <text x="768" y="266" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">real Shelly 3EM</text>
+  <text x="768" y="283" text-anchor="middle" font-size="11" fill="#607d8b">Pro3EM · 3EM Gen3 · …</text>
 
   <!-- Storage -->
   <g filter="url(#sh)">
@@ -100,15 +104,15 @@
   <!-- Arrows: solid -->
   <g stroke="#455a64" stroke-width="2.5" fill="none" marker-end="url(#arr)">
     <line x1="170" y1="150" x2="324" y2="150"/>
-    <line x1="584" y1="145" x2="694" y2="145"/>
-    <line x1="768" y1="282" x2="768" y2="392"/>
+    <line x1="584" y1="145" x2="718" y2="145"/>
+    <line x1="768" y1="292" x2="768" y2="392"/>
   </g>
   <line x1="700" y1="462" x2="516" y2="462" stroke="#455a64" stroke-width="2.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
   <g font-size="12" font-weight="600" fill="#37474f">
     <rect x="196" y="124" width="104" height="18" rx="9" fill="#ffffff" stroke="#cfd8dc"/>
     <text x="248" y="137" text-anchor="middle">BLE · onboarding</text>
-    <rect x="602" y="119" width="74" height="18" rx="9" fill="#ffffff" stroke="#cfd8dc"/>
-    <text x="639" y="132" text-anchor="middle">HTTP /rpc</text>
+    <rect x="614" y="119" width="74" height="18" rx="9" fill="#ffffff" stroke="#cfd8dc"/>
+    <text x="651" y="132" text-anchor="middle">HTTP /rpc</text>
     <rect x="776" y="326" width="52" height="18" rx="9" fill="#ffffff" stroke="#cfd8dc"/>
     <text x="802" y="339" text-anchor="middle">MQTT</text>
   </g>
@@ -116,7 +120,7 @@
   <!-- Arrows: dashed (storage LAN access) -->
   <g stroke="#90a4ae" stroke-width="2.5" fill="none" stroke-dasharray="7 6" marker-end="url(#arrg)">
     <line x1="420" y1="350" x2="420" y2="290"/>
-    <line x1="508" y1="380" x2="694" y2="222"/>
+    <line x1="508" y1="380" x2="718" y2="220"/>
   </g>
   <g font-size="11" font-weight="600" fill="#607d8b">
     <rect x="270" y="309" width="140" height="18" rx="9" fill="#ffffff" stroke="#e1e6ec"/>
