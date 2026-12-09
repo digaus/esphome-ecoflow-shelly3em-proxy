@@ -6,16 +6,27 @@ An [ESPHome](https://esphome.io) external component that lets you drive an
 meter EcoFlow normally requires.
 
 The ESP32 running this component impersonates an `EcoFlowPro3EM` over
-Bluetooth LE toward the EcoFlow app, and transparently forwards the Shelly mOS
-BLE-RPC traffic to a **real** Shelly `Pro3EM` or `3EM Gen3` meter over HTTP on
-your LAN. The EcoFlow app onboards the proxy as if it were a genuine
-EcoFlow-branded meter; the real meter keeps its own network config and is never
-touched.
+Bluetooth LE toward the EcoFlow app. It works in one of two modes:
 
-> **Status:** working proof of concept. Onboarding in the EcoFlow app succeeds,
-> the target meter survives reboots, and live energy data is forwarded. Use at
-> your own risk — this is an independent reverse-engineering project, not
-> affiliated with or endorsed by EcoFlow or Shelly / Allterco.
+- **Forwarding (`ef_pro3em_proxy`):** the ESP transparently forwards the
+  Shelly mOS RPC traffic to a **real** Shelly 3EM meter with `/rpc` (e.g.
+  `Pro3EM`, `3EM Gen3`) over HTTP on your LAN. The real meter keeps its own
+  network config and is never touched.
+- **Virtual meter (`ef_pro3em_meter`, preview):** the ESP **is** the meter. It
+  serves its own values from Home Assistant / ESPHome sensors or a Shelly 3EM
+  **Gen1**, and connects to the EcoFlow cloud itself. No real Pro3EM / 3EM
+  Gen3 needed — see [Virtual meter](#virtual-meter-ef_pro3em_meter-preview).
+
+Either way, the EcoFlow app onboards the ESP as if it were a genuine
+EcoFlow-branded meter.
+
+> **Status:** working proof of concept. Forwarding: onboarding in the EcoFlow
+> app succeeds, the target meter survives reboots, and live energy data is
+> forwarded. Virtual meter: onboarding, live values and import/export counting
+> verified with the real EcoFlow cloud; battery control on the virtual values
+> is not verified yet. Use at your own risk — this is an independent
+> reverse-engineering project, not affiliated with or endorsed by EcoFlow or
+> Shelly / Allterco.
 
 ## How it works
 
@@ -28,6 +39,10 @@ touched.
                                            ├─ stubs WiFi.SetConfig / WiFi.GetStatus locally
                                            └─ forwards everything else to the real meter, rewriting its id back to the EF id
 ```
+
+This section describes the forwarding mode. The virtual meter answers all
+RPCs from its own values instead and is described in
+[Virtual meter](#virtual-meter-ef_pro3em_meter-preview).
 
 - The impersonated EcoFlow identity is **derived from the chosen meter's own
   MAC**: it advertises as `EcoFlowPro3EM-<MAC>`.
@@ -64,7 +79,13 @@ been verified against a real device yet — reports welcome.
 ## Requirements
 
 - An **ESP32** board (tested on a generic `esp32dev` / ESP-IDF framework).
-- A real Shelly `Pro3EM` or `3EM Gen3` on the same LAN, reachable by mDNS.
+- A data source for the meter values, one of:
+  - **Forwarding (`ef_pro3em_proxy`):** a real Shelly 3EM meter with `/rpc`
+    (see *Supported meters*) on the same LAN, reachable by mDNS.
+  - **Virtual meter (`ef_pro3em_meter`):** Home Assistant / ESPHome sensors,
+    or a Shelly 3EM **Gen1** reachable over HTTP. No real Pro3EM / 3EM Gen3
+    needed. For the import/export view in the EcoFlow app the source must
+    also provide energy counters (see *Virtual meter*).
 - ESPHome (the component targets the Bluedroid `esp32_ble_server` stack —
   **no Arduino, no NimBLE**).
 
