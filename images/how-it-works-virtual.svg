@@ -35,24 +35,21 @@
   <text x="135" y="257" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">ESPHome sensors</text>
   <text x="135" y="274" text-anchor="middle" font-size="11" fill="#607d8b">sensors:</text>
 
-  <!-- Source: Shelly 3EM Gen1 -->
+  <!-- Source: Shelly 3EM Gen1 style module (white body, raised capsule front) -->
   <g filter="url(#sh)">
-    <rect x="290" y="70" width="112" height="146" rx="10" fill="#fafafa" stroke="#b0bec5"/>
+    <rect x="296" y="72" width="100" height="146" rx="16" fill="#f7f8f9" stroke="#cfd8dc"/>
   </g>
-  <rect x="290" y="70" width="112" height="28" rx="10" fill="#eceff1"/>
-  <rect x="290" y="188" width="112" height="28" rx="10" fill="#eceff1"/>
-  <g fill="#ffffff" stroke="#90a4ae">
-    <circle cx="308" cy="84" r="6"/><circle cx="332" cy="84" r="6"/><circle cx="356" cy="84" r="6"/><circle cx="380" cy="84" r="6"/>
-    <circle cx="308" cy="202" r="6"/><circle cx="332" cy="202" r="6"/><circle cx="356" cy="202" r="6"/><circle cx="380" cy="202" r="6"/>
+  <g fill="#cfd8dc">
+    <rect x="312" y="80" width="10" height="4" rx="2"/><rect x="328" y="80" width="10" height="4" rx="2"/><rect x="344" y="80" width="10" height="4" rx="2"/><rect x="360" y="80" width="10" height="4" rx="2"/><rect x="376" y="80" width="10" height="4" rx="2"/>
   </g>
-  <g stroke="#90a4ae" stroke-width="2">
-    <line x1="304" y1="84" x2="312" y2="84"/><line x1="328" y1="84" x2="336" y2="84"/><line x1="352" y1="84" x2="360" y2="84"/><line x1="376" y1="84" x2="384" y2="84"/>
-    <line x1="304" y1="202" x2="312" y2="202"/><line x1="328" y1="202" x2="336" y2="202"/><line x1="352" y1="202" x2="360" y2="202"/><line x1="376" y1="202" x2="384" y2="202"/>
+  <rect x="390" y="134" width="4" height="22" rx="2" fill="#dfe3e6"/>
+  <g filter="url(#sh)">
+    <rect x="316" y="94" width="60" height="114" rx="30" fill="#ffffff" stroke="#c5ccd1"/>
   </g>
-  <rect x="306" y="110" width="80" height="36" rx="4" fill="#263238"/>
-  <text x="346" y="133" text-anchor="middle" font-size="14" font-weight="700" fill="#80deea">3EM</text>
-  <circle cx="314" cy="164" r="4" fill="#66bb6a"/>
-  <text x="372" y="168" text-anchor="middle" font-size="10" font-weight="700" fill="#78909c">Gen1</text>
+  <line x1="316" y1="151" x2="376" y2="151" stroke="#eceff1"/>
+  <rect x="334" y="116" width="24" height="5" rx="2.5" fill="#b0bec5"/>
+  <circle cx="352" cy="118.5" r="1.6" fill="#66bb6a"/>
+  <rect x="335" y="178" width="22" height="9" rx="4.5" fill="#e3e7ea" stroke="#b0bec5"/>
   <text x="346" y="240" text-anchor="middle" font-size="14" font-weight="700" fill="#1f2933">Shelly 3EM Gen1</text>
   <text x="346" y="257" text-anchor="middle" font-size="11" fill="#607d8b">shelly_gen1:</text>
 
