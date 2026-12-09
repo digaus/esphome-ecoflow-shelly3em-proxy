@@ -147,7 +147,7 @@ switch:
 | `ef_fw` | `20261113-111618/2.2.1-gffa2ea1` | EFPEM firmware id string. |
 | `ef_ver` | `2.2.1` | EFPEM version string. |
 | `ef_app` | `Pro3EMEF` | EFPEM app string. |
-| `lan_mode` | `direct` | `direct`: no LAN server, identical to earlier versions. `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP, see *LAN RPC interface*. |
+| `lan_mode` | `direct` | `direct`: no LAN server; `WiFi.GetStatus` reports the real meter's IP, so the EcoFlow storage talks to the real meter directly; the ESP is then needed only for onboarding (switching it off afterwards is untested, see *LAN RPC interface*). `proxy`: serve Shelly RPC (HTTP + WebSocket) on the ESP's own IP under the EcoFlow identity, see *LAN RPC interface*. |
 | `rpc_port` | `80` | Port of the Shelly RPC server (`proxy` only). |
 | `notify_interval` | `1s` (forward) | Forward mode: how often `NotifyStatus` is pushed to WebSocket clients (`proxy` only). Virtual meter: optional minimum cadence (1s–300s); `NotifyStatus` is sent when the values change (at most once per second) and when a client identifies itself; absent = only on change. |
 | `ble_mode` | `on_demand` | `on_demand`: the BLE stack is off after boot; turn it on with the BLE switch (needed for EcoFlow onboarding); it turns itself off after `ble_timeout` (the virtual meter with cloud MQTT also about 5 s after onboarding, `ble_onboarding_auto_off`). `always`: BLE on from boot, no auto-off (behaviour before this option existed); cannot be combined with `esp32_ble: enable_on_boot: false` (config error). `on_demand` requires `switch: - platform: ef_pro3em_proxy`. |
@@ -235,14 +235,31 @@ modem sleep the ping rose from ~19 ms to ~200 ms in a measurement (BLE off).
 
 ## LAN RPC interface (opt-in: `lan_mode: proxy`)
 
-With the default `lan_mode: direct` nothing changes: the ESP only speaks BLE
-toward the EcoFlow app, no extra server runs, and the ESPHome web UI stays on
-port 80. `WiFi.GetStatus` reports the ESP's own IP in both modes.
+With the default `lan_mode: direct` the ESP speaks only BLE toward the EcoFlow
+app, no extra server runs, and the ESPHome web UI stays on port 80.
+`WiFi.GetStatus` reports the selected real meter's IP (the ESP's own IP only
+once the proxy has detected that another device answers at the meter's
+address), so a storage that talks to the meter over the LAN reaches the real meter directly.
+This works as long as the storage accepts the real meter as it is: over the LAN
+the real meter answers with its own identity (`Shelly.GetDeviceInfo`: its own
+id, model and app), not the EcoFlow one. If the storage refuses it (e.g. it
+checks the device type), use `lan_mode: proxy`. Give the meter a fixed address
+(DHCP reservation): after an address change the storage keeps the old one until
+it asks again.
+
+In `direct` mode the ESP is meant for **onboarding only**: it gives the EcoFlow
+app the EcoFlow identity over BLE and passes the app's configuration (e.g.
+`MQTT.SetConfig` for the EcoFlow cloud) on to the real meter. Afterwards the
+storage talks to the real meter itself (over the LAN, and via the cloud
+connection the real meter then holds), so in theory the ESP can be switched
+off after onboarding. **Not tested yet:** whether the storage keeps working
+with the ESP off, and what happens when the app asks the meter over BLE again
+(e.g. re-onboarding or settings) — then the ESP has to be on.
 
 With `lan_mode: proxy` the ESP additionally answers Shelly Gen2 RPC on its own
 LAN IP under the spoofed EcoFlow identity, backed by the real meter (same
-forwarder and id rewrite as over BLE). This is meant for the case that EcoFlow
-talks to the meter over the LAN — whether it does is not verified yet.
+forwarder and id rewrite as over BLE). Use it if the storage refuses the real meter in
+`direct` mode. Whether EcoFlow talks to the meter over the LAN at all is not verified yet.
 
 Enable it like this (the web UI must leave port 80 first; config validation
 rejects `proxy` while `web_server`, or `captive_portal` / `prometheus` /

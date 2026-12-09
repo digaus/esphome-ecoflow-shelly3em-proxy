@@ -646,7 +646,8 @@ void EfPro3emProxy::on_mqtt_status_result_(const std::string &resp) {
   this->meter_mqtt_ = std::move(s);
 }
 
-// First assigned IP of this node (same lookup WiFi.GetStatus always used), "" if none.
+// First assigned IP of this node, "" if none. WiFi.GetStatus reports it in proxy mode (and in
+// direct mode only while the target is suspect, PLAN_C2); also used for the proxy-mode IP rewrite.
 std::string EfPro3emProxy::own_ip_() const {
   for (auto &a : esphome::network::get_ip_addresses()) {
     if (a.is_set()) {
@@ -657,6 +658,13 @@ std::string EfPro3emProxy::own_ip_() const {
   }
   return "";
 }
+
+#ifndef USE_EF_RPC_BACKEND
+std::string EfPro3emProxy::wifi_status_ip() const {
+  return ef_pro3em_proxy::wifi_status_ip(this->lan_mode_ == LanMode::DIRECT, this->own_ip_(), this->target_ip_,
+                                         this->target_suspect_);
+}
+#endif
 
 void EfPro3emProxy::dump_config() {
   ESP_LOGCONFIG(TAG, "EcoFlow Pro3EM proxy:");
@@ -964,14 +972,26 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
     ESP_LOGD(TAG, "  -> WiFi.SetConfig STUBBED (real meter untouched)");
 
   } else if (method == "WiFi.GetStatus") {
+#ifndef USE_EF_RPC_BACKEND
+    // PLAN_C2: lan_mode direct reports the real meter's IP, so the client talks to it directly.
+    std::string ip = this->wifi_status_ip();
+#else
     std::string ip = this->own_ip_();
     if (ip.empty())
       ip = "0.0.0.0";
+#endif
     std::string ssid_field = this->fake_ssid_.empty() ? "null" : (std::string("\"") + this->fake_ssid_ + "\"");
     std::string result = std::string("{\"sta_ip\":\"") + ip + "\",\"status\":\"got ip\",\"ssid\":" + ssid_field +
                          ",\"channel\":11,\"rssi\":-50,\"bssid\":\"00:00:00:00:00:00\",\"sta_ip6\":null}";
     resp = this->local_envelope_(id_tok, result);
+#ifndef USE_EF_RPC_BACKEND
+    ESP_LOGD(TAG, "  -> WiFi.GetStatus answered locally: sta_ip %s (%s)", ip.c_str(),
+             this->lan_mode_ == LanMode::PROXY ? "this ESP, proxy mode"
+             : ip == this->target_ip_          ? "real meter"
+                                               : "this ESP, target IP answers as another device");
+#else
     ESP_LOGD(TAG, "  -> WiFi.GetStatus STUBBED (fake 'got ip')");
+#endif
 
 #ifndef USE_EF_RPC_BACKEND
   } else if (this->target_suspect_) {

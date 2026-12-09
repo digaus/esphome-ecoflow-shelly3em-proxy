@@ -87,6 +87,13 @@ std::string pick_target_ip(const std::vector<std::string> &announced, const std:
   return announced.front();
 }
 
+std::string wifi_status_ip(bool direct, const std::string &own_ip, const std::string &target_ip,
+                           bool target_suspect) {
+  if (direct && !target_ip.empty() && !target_suspect)
+    return target_ip;
+  return own_ip.empty() ? std::string("0.0.0.0") : own_ip;
+}
+
 uint32_t browse_max_results(uint32_t free_internal) {
   if (free_internal <= BROWSE_HEAP_RESERVE)
     return BROWSE_MIN_RESULTS;
