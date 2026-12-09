@@ -25,8 +25,8 @@ static constexpr uint32_t TX_TASK_STACK = 4096;
 static constexpr int MQTT_BUFFER_SIZE = 2048;     // in + out buffer each; larger messages arrive in chunks
 static constexpr int MQTT_TASK_STACK = 6144;      // esp-mqtt default (mqtt_config.h MQTT_TASK_STACK)
 static constexpr uint64_t MQTT_OUTBOX_LIMIT = 4096;
-// QoS 1 re-send of an un-acked publish inside a session: well above the em:0 period,
-// so a slow PUBACK (> 1 s, esp-mqtt default) does not double the 1 Hz em:0 stream.
+// QoS 1 re-send of an un-acked publish inside a session: well above the em:0 minimum
+// gap (1 s, PLAN_B5), so a slow PUBACK (> 1 s, esp-mqtt default) does not double em:0 frames.
 static constexpr int MQTT_RETRANSMIT_TIMEOUT_MS = 10000;
 // With auto-reconnect off this only sets how long esp-mqtt's task sleeps per turn in
 // WAIT_RECONNECT (half of it, mqtt_client.c:1829-1831). esp_mqtt_client_destroy waits

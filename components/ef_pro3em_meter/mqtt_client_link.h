@@ -113,8 +113,8 @@ class MqttClientLink : public Component, public MqttLink {
   void on_sample_();                                                       // Task 8
   void minute_tick_(uint32_t now);                                         // Task 8
   void close_minute_(int64_t minute_start, int64_t unix_ms);                // Task 8
-  void em_tick_(uint32_t now);                                             // Task 4 (D1)
-  bool em_valid_() const;                                                  // Task 4 (D1)
+  void em_tick_(uint32_t now);                                             // PLAN_B5: em:0 on change
+  bool em_valid_() const;                                                  // em:0 sendable (not "no data")
   void publish_em_(uint32_t now, const EmOut &e, uint32_t fp);  // PLAN_B5
   void note_em_frame_(uint32_t now);  // PLAN_B5: per-minute em:0 statistics
   bool em_quiet_();  // Task 5b: proxy_->em_quiet() (false without a proxy)
