@@ -48,9 +48,8 @@ esp32_ble_server:
   model: "Pro3EM"
 
 external_components:
-  - source:
-      type: local
-      path: components
+  - source: github://digaus/esphome-ecoflow-shelly3em-proxy
+    components: [ef_pro3em_proxy, ef_pro3em_meter]
 
 ef_pro3em_proxy:
   id: ef_proxy
