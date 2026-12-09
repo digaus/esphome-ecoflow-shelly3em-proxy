@@ -38,7 +38,7 @@ int main() {
   CHECK(!parse_ipv4("192.168.3").has_value());
   CHECK(!parse_ipv4("192.168.3.10.1").has_value());
   CHECK(!parse_ipv4("192.168.3.256").has_value());
-  CHECK(!parse_ipv4("192.168.3.0010").has_value());  // 4 digits
+  CHECK(!parse_ipv4("192.168.3.0010").has_value());  // leading zero (also 4 digits)
   CHECK(!parse_ipv4("192.168..10").has_value());
   CHECK(!parse_ipv4("192.168.3.010").has_value());  // leading zero = octal in inet_aton
   CHECK(!parse_ipv4("192.168.003.10").has_value());

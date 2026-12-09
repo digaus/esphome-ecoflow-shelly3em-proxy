@@ -1015,6 +1015,20 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
       // Worker never came up (queue alloc or task create failed) -> inline fallback.
       resp = this->forward_http_(ca ? this->install_ecoflow_ca_(req_json, this->target_ip_) : req_json,
                                  this->target_ip_);
+#ifndef USE_EF_RPC_BACKEND
+      // PLAN_C1 (D8, code review cycle 1 Task 4 NB1): the same foreign-answer guard as
+      // poll_forward_results_(); this answer always comes from target_ip_.
+      if (!resp.empty() && answer_from_other_device(resp, this->real_id_)) {
+        ESP_LOGW(TAG, "%s answered as %s, not as %s; answer dropped, forwarding paused, looking the meter up",
+                 this->target_ip_.c_str(), extract_str_raw(resp, "src").c_str(), this->real_id_.c_str());
+        resp.clear();
+        this->target_suspect_ = true;
+      }
+      if (resp.empty())
+        this->target_lost_ = true;
+      else if (!this->target_suspect_)
+        this->target_lost_ = false;
+#endif
       if (resp.empty()) {
         resp = std::string("{\"id\":") + id_tok +
                ",\"error\":{\"code\":-114,\"message\":\"proxy backend unreachable\"}}";
