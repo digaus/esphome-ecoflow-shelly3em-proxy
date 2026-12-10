@@ -160,6 +160,7 @@ switch:
 | `ble_timeout` | `10min` | `on_demand` only: BLE turns off this long after it was switched on or after the last BLE client disconnected; never while a client is connected. `0s` = never; otherwise 10s – 24h. |
 | `ble_onboarding_auto_off` | `true` | `on_demand` with the virtual meter and `mqtt_client:` only: switch BLE off once the EcoFlow cloud has finished onboarding, i.e. after the app stored the cloud broker over BLE (`MQTT.SetConfig`), the cloud connection came up and the cloud sent `Script.Start` (or 30 s after the cloud connected without it). If the app is still connected over BLE, the ESP restarts once and comes up with BLE off. No effect with `ble_mode: always` or the forwarding proxy. `false` = only `ble_timeout` / the switch. |
 | `ble_onboarding_timeout` | `5s` | Delay between the end of onboarding and the BLE switch-off (0s – 24h), so the app's last requests over BLE are still answered; ignored with `ble_onboarding_auto_off: false`. |
+| `identity_patch_script` | `true` | Forward mode: after onboarding, install a small watcher script (`ef-identity-patch`) on the real meter that rewrites `deviceInfo` in EcoFlow's cloud heartbeat script, so the cloud sees the same EcoFlow identity the ESP advertised (the real meter otherwise reports its own `shelly*-<mac>` id there). The script source is [`components/ef_pro3em_proxy/ef_identity_patch.js`](components/ef_pro3em_proxy/ef_identity_patch.js) and can be installed by hand. `false` = do not install it. No effect with the virtual meter. |
 
 `ef_model` and `ef_app` default to values captured from a genuine EcoFlow ×
 Shelly meter (2025); `ef_fw` and `ef_ver` default to the current Pro3EMEF stable
@@ -238,6 +239,19 @@ modem sleep the ping rose from ~19 ms to ~200 ms in a measurement (BLE off).
    discover your meter(s), then pick one in the **Proxy Target** dropdown.
    On later boots the saved meter is reconnected within seconds.
 3. Turn on the **BLE** switch, then add a *Shelly Pro3EM* energy meter in the EcoFlow app and let it onboard the proxy over Bluetooth. The selection is persisted across reboots; BLE switches itself off again `ble_timeout` (10 min) after the app disconnected.
+
+### Identity patch script (forward mode)
+
+The real Shelly reports to the EcoFlow cloud over MQTT itself; the ESP is not in
+that path. EcoFlow installs a heartbeat script on the meter that publishes the
+meter's own identity (`shelly*-<mac>`). With `identity_patch_script: true`
+(default) the proxy installs `ef-identity-patch` on the meter after onboarding;
+it rewrites that heartbeat to carry the EcoFlow identity the ESP advertised,
+matching the rest of the proxy. Whether the cloud keeps accepting the rewritten
+heartbeat over long periods is not verified yet. To undo it, delete the
+`ef-identity-patch` script in the meter's web UI (Scripts); EcoFlow restores its
+original on the next cloud reconnect or meter reboot. A copy installed by hand
+under a different name is left untouched — delete it to avoid two watchers.
 
 ## LAN RPC interface (opt-in: `lan_mode: proxy`)
 
