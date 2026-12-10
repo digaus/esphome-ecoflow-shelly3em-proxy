@@ -3,6 +3,9 @@
 #include "log_redact.h"
 #include "ecoflow_ca.h"
 #include "discovery_util.h"
+#ifdef USE_EF_IDENTITY_PATCH
+#include "identity_patch.h"
+#endif
 
 #ifdef USE_ESP32
 
@@ -128,12 +131,18 @@ struct ForwardJob {
 #ifndef USE_EF_RPC_BACKEND
   uint32_t connect_timeout_ms{0};  // PLAN_C1: > 0 = bounded connect (identity probe)
 #endif
+#ifdef USE_EF_IDENTITY_PATCH
+  bool idpatch_candidate{false};  // PLAN_C3: an accepted EcoFlow MQTT.SetConfig over BLE arms the install
+#endif
 };
 struct ForwardResult {
   std::string resp;    // raw forwarded response body ("" on failure)
   std::string id_tok;  // echoed back so the main loop can build the error envelope
   std::string ip;      // the job's target IP snapshot (the IP this answer came from)
   RpcOrigin origin;    // copied from the job
+#ifdef USE_EF_IDENTITY_PATCH
+  bool idpatch_accepted{false};  // PLAN_C3: this forward was an accepted EcoFlow MQTT.SetConfig
+#endif
 };
 // Flash-persisted target selection. Fixed-size POD so it fits ESPHome preferences.
 // 64 bytes comfortably holds any Shelly mDNS instance label (~25-40 chars).
@@ -318,11 +327,37 @@ void EfPro3emProxy::forward_task_(void *arg) {
     res->id_tok = job->id_tok;
     res->ip = job->ip;
     res->origin = std::move(job->origin);
+#ifdef USE_EF_IDENTITY_PATCH
+    // PLAN_C3: an IDENTITY_PATCH internal job installs the watcher over Shelly RPC
+    // instead of forwarding; the result carries a short "<outcome> <id|step>" summary.
+    if (res->origin.transport == RpcTransport::INTERNAL &&
+        res->origin.internal == InternalKind::IDENTITY_PATCH) {
+      PatchResult pr = install_identity_patch(self->identity_patch_code_, 1024,
+                                              [self, &ip = job->ip](const std::string &f) {
+                                                return self->forward_http_(f, ip);
+                                              });
+      if (pr.outcome == PatchOutcome::CURRENT)
+        res->resp = "CURRENT " + std::to_string(pr.script_id);
+      else if (pr.outcome == PatchOutcome::INSTALLED)
+        res->resp = "INSTALLED " + std::to_string(pr.script_id);
+      else
+        res->resp = std::string("FAILED ") + pr.failed_step;
+      delete job;
+      if (xQueueSend(self->fwd_resp_q_, &res, portMAX_DELAY) != pdTRUE)
+        delete res;
+      continue;
+    }
+#endif
     const std::string req = job->ecoflow_ca ? self->install_ecoflow_ca_(job->req, job->ip) : job->req;
 #ifdef USE_EF_RPC_BACKEND
     res->resp = self->forward_http_(req, job->ip);
 #else
     res->resp = self->forward_http_(req, job->ip, job->connect_timeout_ms);  // PLAN_C1
+#endif
+#ifdef USE_EF_IDENTITY_PATCH
+    // PLAN_C3: schedule the install only when the real meter accepted the SetConfig.
+    // Check the original request (the CA rewrite only touches ssl_ca, not the method/id).
+    res->idpatch_accepted = job->idpatch_candidate && rpc_accepted(job->req, res->resp, "mqtt.setconfig");
 #endif
     delete job;
     if (xQueueSend(self->fwd_resp_q_, &res, portMAX_DELAY) != pdTRUE)
@@ -341,8 +376,18 @@ void EfPro3emProxy::poll_forward_results_() {
     std::string id_tok = std::move(res->id_tok);
     std::string ip = std::move(res->ip);
     RpcOrigin origin = std::move(res->origin);
+#ifdef USE_EF_IDENTITY_PATCH
+    // PLAN_C3 (NB1): read the flag before the res object is freed below; res dangles after.
+    const bool idp_accepted = res->idpatch_accepted;
+#endif
     delete res;
 #ifndef USE_EF_RPC_BACKEND
+#ifdef USE_EF_IDENTITY_PATCH
+    if (origin.transport == RpcTransport::INTERNAL && origin.internal == InternalKind::IDENTITY_PATCH) {
+      this->on_identity_patch_result_(resp, ip);  // PLAN_C3: summary line, never rewritten or routed
+      continue;
+    }
+#endif
     if (origin.transport == RpcTransport::INTERNAL && origin.internal == InternalKind::PROBE) {
       this->on_probe_result_(resp, ip);  // PLAN_C1: raw body, never rewritten or routed
       continue;
@@ -379,6 +424,10 @@ void EfPro3emProxy::poll_forward_results_() {
     }
     ESP_LOGD(TAG, "  <- forwarded response ready (%u bytes)", (unsigned) resp.size());
     this->route_response_(origin, std::move(resp));
+#ifdef USE_EF_IDENTITY_PATCH
+    if (idp_accepted)
+      this->schedule_identity_patch_();  // PLAN_C3 (D5): arm the 10 s install after a clean onboarding
+#endif
   }
 }
 
@@ -1007,9 +1056,17 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
     // Gate on the task, not just the queue: if xTaskCreate failed the queues
     // exist but nothing would ever consume the job.
     const bool ca = mqtt_setconfig_wants_ecoflow_ca(req_json);
+#ifdef USE_EF_IDENTITY_PATCH
+    // PLAN_C3 (D5): an EcoFlow MQTT.SetConfig that arrived over BLE arms the identity-patch
+    // install once the forwarded answer comes back accepted (checked in forward_task_).
+    const bool idp = origin.transport == RpcTransport::BLE && mqtt_setconfig_to_ecoflow(req_json);
+#endif
     if (this->fwd_task_ != nullptr) {
       auto *job = new ForwardJob{req_json, id_tok, this->target_ip_, std::move(origin)};
       job->ecoflow_ca = ca;
+#ifdef USE_EF_IDENTITY_PATCH
+      job->idpatch_candidate = idp;
+#endif
       if (xQueueSend(this->fwd_req_q_, &job, 0) == pdTRUE) {
         ESP_LOGD(TAG, "  -> forwarding to %s (async)", this->target_ip_.c_str());
         if (ca)
@@ -1034,6 +1091,10 @@ void EfPro3emProxy::dispatch_(const std::string &req_json, RpcOrigin origin) {
       resp = std::string("{\"id\":") + id_tok + ",\"error\":{\"code\":-114,\"message\":\"proxy busy\"}}";
     } else {
       // Worker never came up (queue alloc or task create failed) -> inline fallback.
+#ifdef USE_EF_IDENTITY_PATCH
+      if (idp)  // PLAN_C3 (D6): the installer runs on the worker; inline path does not install.
+        ESP_LOGW(TAG, "  identity patch script not installed (forward worker unavailable)");
+#endif
       resp = this->forward_http_(ca ? this->install_ecoflow_ca_(req_json, this->target_ip_) : req_json,
                                  this->target_ip_);
 #ifndef USE_EF_RPC_BACKEND
@@ -2000,6 +2061,61 @@ void EfPro3emProxy::on_probe_result_(const std::string &resp, const std::string 
   this->fast_.probe_done(false);
   this->start_fast_query_(FastStep::SRV);
 }
+
+#ifdef USE_EF_IDENTITY_PATCH
+// PLAN_C3 (D5): arm the 10 s install timer after an accepted EcoFlow MQTT.SetConfig.
+// A fresh onboarding replaces a pending timer (same name) and resets the retry count.
+void EfPro3emProxy::schedule_identity_patch_() {
+  this->idpatch_ip_ = this->target_ip_;
+  this->idpatch_retries_ = 0;
+  this->set_timeout("ef_idpatch", 10000, [this] { this->start_identity_patch_(); });
+  ESP_LOGD(TAG, "identity patch script: install on %s in 10 s", this->idpatch_ip_.c_str());
+}
+
+// PLAN_C3 (D5): at fire time, enqueue the INTERNAL install job unless the target moved,
+// turned suspect, there is no worker, or no script is embedded. Queue full -> one retry.
+void EfPro3emProxy::start_identity_patch_() {
+  if (this->target_ip_ != this->idpatch_ip_) {
+    ESP_LOGD(TAG, "identity patch script: target IP changed since scheduling, not installed");
+    return;
+  }
+  if (this->target_suspect_) {
+    ESP_LOGD(TAG, "identity patch script: target suspect, not installed");
+    return;
+  }
+  if (this->fwd_task_ == nullptr || this->identity_patch_code_ == nullptr) {
+    ESP_LOGD(TAG, "identity patch script: no worker or no script, not installed");
+    return;
+  }
+  RpcOrigin origin;
+  origin.transport = RpcTransport::INTERNAL;
+  origin.internal = InternalKind::IDENTITY_PATCH;
+  auto *job = new ForwardJob{"", "0", this->idpatch_ip_, std::move(origin)};
+  if (xQueueSend(this->fwd_req_q_, &job, 0) != pdTRUE) {
+    delete job;  // worker busy
+    if (this->idpatch_retries_++ == 0) {
+      this->set_timeout("ef_idpatch", 10000, [this] { this->start_identity_patch_(); });
+      ESP_LOGD(TAG, "identity patch script: worker busy, retry in 10 s");
+    } else {
+      ESP_LOGW(TAG, "identity patch script: worker busy, not installed");
+    }
+  }
+}
+
+// PLAN_C3 (Step 6, NB1b): log against the IP the install actually ran on (job snapshot),
+// not idpatch_ip_, which a second onboarding may have overwritten mid-install.
+void EfPro3emProxy::on_identity_patch_result_(const std::string &resp, const std::string &ip) {
+  const size_t sp = resp.find(' ');
+  const std::string outcome = resp.substr(0, sp);
+  const std::string rest = sp == std::string::npos ? std::string() : resp.substr(sp + 1);
+  if (outcome == "INSTALLED")
+    ESP_LOGI(TAG, "Identity patch script installed on %s (script %s)", ip.c_str(), rest.c_str());
+  else if (outcome == "CURRENT")
+    ESP_LOGI(TAG, "Identity patch script on %s already current (script %s)", ip.c_str(), rest.c_str());
+  else
+    ESP_LOGW(TAG, "Identity patch script on %s failed at step '%s'", ip.c_str(), rest.c_str());
+}
+#endif
 
 void EfPro3emProxy::start_fast_query_(FastStep step) {
   if (step == FastStep::SRV) {

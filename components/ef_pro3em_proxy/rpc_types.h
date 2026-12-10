@@ -27,7 +27,7 @@ struct HttpReply {
 
 // Which internal poll an INTERNAL origin belongs to.
 // PROBE (PLAN_C1): identity probe of the saved target at its last known IP.
-enum class InternalKind : uint8_t { NOTIFY_STATUS, MQTT_STATUS, PROBE };
+enum class InternalKind : uint8_t { NOTIFY_STATUS, MQTT_STATUS, PROBE, IDENTITY_PATCH };
 
 struct RpcOrigin {
   RpcTransport transport{RpcTransport::BLE};

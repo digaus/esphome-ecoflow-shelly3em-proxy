@@ -109,6 +109,13 @@ class EfPro3emProxy : public Component {
   void set_ef_ver(const std::string &v) { this->ef_ver_ = v; }
   void set_ef_app(const std::string &v) { this->ef_app_ = v; }
 
+#ifdef USE_EF_IDENTITY_PATCH
+  // PLAN_C3: forward mode only. The rendered ef-identity-patch watcher script
+  // (header line + JS), embedded by codegen; installed on the real meter after
+  // an accepted EcoFlow MQTT.SetConfig over BLE.
+  void set_identity_patch_script(const char *code) { this->identity_patch_code_ = code; }
+#endif
+
 #ifdef USE_SELECT
   void set_target_select(select::Select *sel) { this->target_select_ = sel; }
 #endif
@@ -313,6 +320,14 @@ class EfPro3emProxy : public Component {
   void save_target_ip_pref_(const std::string &instance, const std::string &ip);
 #endif
 
+#ifdef USE_EF_IDENTITY_PATCH
+  // ---- PLAN_C3: install the EcoFlow identity-patch watcher after onboarding ----
+  void schedule_identity_patch_();  // arm the 10 s install timer (D5)
+  void start_identity_patch_();     // enqueue the INTERNAL IDENTITY_PATCH job (D5 gates)
+  // Result log line; `ip` is the job's immutable target snapshot, not idpatch_ip_ (NB1b).
+  void on_identity_patch_result_(const std::string &resp, const std::string &ip);
+#endif
+
   esp32_ble_server::BLEServer *server_{nullptr};
   esp32_ble_server::BLECharacteristic *ch_data_{nullptr};
   esp32_ble_server::BLECharacteristic *ch_rxc_{nullptr};
@@ -427,6 +442,12 @@ class EfPro3emProxy : public Component {
   std::string fast_target_;                   // instance the running attempt looks for
   bool target_lost_{false};     // a forward to target_ip_ got no (or a foreign) answer
   bool target_suspect_{false};  // target_ip_ answered as another device: forward nothing
+#endif
+#ifdef USE_EF_IDENTITY_PATCH
+  // PLAN_C3: identity-patch watcher install state (forward builds, option on).
+  const char *identity_patch_code_{nullptr};  // embedded rendered script, or nullptr
+  std::string idpatch_ip_;                     // target_ip_ snapshot at schedule time
+  uint8_t idpatch_retries_{0};                 // one re-arm when the worker queue is full (D5)
 #endif
 #ifdef USE_EF_RPC_BACKEND
   RpcBackend *backend_{nullptr};
