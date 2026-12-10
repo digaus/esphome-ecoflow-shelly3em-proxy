@@ -1,3 +1,8 @@
+import hashlib
+import json
+from pathlib import Path
+import re
+
 import esphome.codegen as cg
 from esphome.components import socket
 from esphome.components.esp32 import (
@@ -8,6 +13,7 @@ import esphome.config_validation as cv
 from esphome.const import CONF_ENABLE_ON_BOOT, CONF_ID, CONF_PORT
 from esphome.core import CORE
 import esphome.final_validate as fv
+from esphome.helpers import cpp_string_escape
 
 # Drives ESPHome's built-in Bluedroid BLE server (esp32_ble_server) directly,
 # plus mDNS discovery and the network IP for the WiFi stub.
@@ -27,6 +33,7 @@ CONF_BLE_MODE = "ble_mode"
 CONF_BLE_TIMEOUT = "ble_timeout"
 CONF_BLE_ONBOARDING_AUTO_OFF = "ble_onboarding_auto_off"
 CONF_BLE_ONBOARDING_TIMEOUT = "ble_onboarding_timeout"
+CONF_IDENTITY_PATCH_SCRIPT = "identity_patch_script"
 
 ef_pro3em_proxy_ns = cg.esphome_ns.namespace("ef_pro3em_proxy")
 EfPro3emProxy = ef_pro3em_proxy_ns.class_("EfPro3emProxy", cg.Component)
@@ -40,6 +47,23 @@ LAN_MODES = {"proxy": LanMode.PROXY, "direct": LanMode.DIRECT}
 # after ble_timeout without a connected client. always: BLE on (pre-B1b behaviour).
 BleMode = ef_pro3em_proxy_ns.enum("BleMode", is_class=True)
 BLE_MODES = {"always": BleMode.ALWAYS, "on_demand": BleMode.ON_DEMAND}
+
+
+IDENTITY_PATCH_JS = Path(__file__).parent / "ef_identity_patch.js"
+_EF_JS_CONSTS = (("EF_MODEL", CONF_EF_MODEL), ("EF_FW_ID", CONF_EF_FW), ("EF_VER", CONF_EF_VER), ("EF_APP", CONF_EF_APP))
+
+
+def render_identity_patch(js, values):
+    """values: {CONF_EF_*: str}. Returns the header line + JS with the constants injected."""
+    for var, key in _EF_JS_CONSTS:
+        val = values[key]
+        if '"' in val or "\\" in val or "\n" in val:
+            raise cv.Invalid(f"{key} must not contain quotes, backslashes or newlines (identity_patch_script)")
+        js, n = re.subn(rf'^let {var} = "[^"\n]*";$', f"let {var} = {json.dumps(val)};", js, flags=re.M)
+        if n != 1:
+            raise cv.Invalid(f"ef_identity_patch.js: 'let {var} = \"...\";' found {n} times, expected 1")
+    digest = hashlib.sha256(js.encode()).hexdigest()[:12]
+    return f"// ef-identity-patch {digest}\n" + js
 
 
 def _ble_timeout(value):
@@ -102,6 +126,8 @@ CONFIG_SCHEMA = cv.All(
             # PLAN_B4 Task 10: on_demand + virtual meter with mqtt_client: only; no effect otherwise.
             cv.Optional(CONF_BLE_ONBOARDING_AUTO_OFF, default=True): cv.boolean,
             cv.Optional(CONF_BLE_ONBOARDING_TIMEOUT, default="5s"): _ble_onboarding_timeout,
+            # PLAN_C3: forward only; no effect with the virtual meter.
+            cv.Optional(CONF_IDENTITY_PATCH_SCRIPT, default=True): cv.boolean,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _consume_proxy_sockets,
@@ -176,6 +202,11 @@ async def to_code(config):
     cg.add(var.set_ef_fw(config[CONF_EF_FW]))
     cg.add(var.set_ef_ver(config[CONF_EF_VER]))
     cg.add(var.set_ef_app(config[CONF_EF_APP]))
+
+    if config[CONF_IDENTITY_PATCH_SCRIPT] and "ef_pro3em_meter" not in CORE.config:
+        code = render_identity_patch(IDENTITY_PATCH_JS.read_text(encoding="utf-8"), config)
+        cg.add_define("USE_EF_IDENTITY_PATCH")
+        cg.add(var.set_identity_patch_script(cg.RawExpression(cpp_string_escape(code))))
 
     cg.add(var.set_lan_mode(config[CONF_LAN_MODE]))
     cg.add(var.set_rpc_port(config[CONF_RPC_PORT]))
